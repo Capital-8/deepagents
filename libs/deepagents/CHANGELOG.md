@@ -10,6 +10,11 @@
 * **sdk:** check async subagent threads without downloading their state ([#8096](https://github.com/langchain-ai/deepagents/issues/8096)) ([ffde1ac](https://github.com/langchain-ai/deepagents/commit/ffde1ac97211c08599ad032719162e957efdba26))
 * **sdk:** recover from rejected media in any tool result ([#8115](https://github.com/langchain-ai/deepagents/issues/8115)) ([3086686](https://github.com/langchain-ai/deepagents/commit/3086686a1a4f5857707e4e406cfeaf505967d6ed))
 
+### Dependencies
+
+- `langgraph`: `>=1.2.24,<2.0.0` → `>=1.2.25,<2.0.0`
+- `langsmith`: `>=0.16.3` → `>=0.16.4`
+
 ## [0.7.44](https://github.com/langchain-ai/deepagents/compare/deepagents==0.7.43...deepagents==0.7.44) (2026-12-01)
 
 ### Features
