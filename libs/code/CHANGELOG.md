@@ -2,6 +2,13 @@
 
 # Deep Agents Code Changelog
 
+## [0.2.25](https://github.com/langchain-ai/deepagents/compare/deepagents-code==0.2.24...deepagents-code==0.2.25) (2026-12-13)
+
+
+### Bug Fixes
+
+* **code:** refresh Auto classifier recommendations ([#8456](https://github.com/langchain-ai/deepagents/issues/8456)) ([6f912e6](https://github.com/langchain-ai/deepagents/commit/6f912e65dc4e5404fbfe7de3354363e1fac76d02))
+
 ## [0.2.24](https://github.com/langchain-ai/deepagents/compare/deepagents-code==0.2.23...deepagents-code==0.2.24) (2026-12-13)
 
 ### Features
