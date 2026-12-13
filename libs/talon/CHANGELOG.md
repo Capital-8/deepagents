@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.1.4](https://github.com/langchain-ai/deepagents/compare/deepagents-talon==0.1.3...deepagents-talon==0.1.4) (2026-12-13)
+
+
+### Bug Fixes
+
+* **talon:** avoid redundant clarification questions ([#8446](https://github.com/langchain-ai/deepagents/issues/8446)) ([01e7011](https://github.com/langchain-ai/deepagents/commit/01e70112db5b928428a1c911a675847659f01eb8))
+* **talon:** bound recovery after an empty reply ([#8429](https://github.com/langchain-ai/deepagents/issues/8429)) ([b07213c](https://github.com/langchain-ai/deepagents/commit/b07213c12789e57092e9cfe02e9dc3155664d5eb))
+* **talon:** enable Planner receipts on Home delivery turns ([#8447](https://github.com/langchain-ai/deepagents/issues/8447)) ([5eedf6e](https://github.com/langchain-ai/deepagents/commit/5eedf6e88c854108e5b89bcb063c07b956b1c217))
+* **talon:** end an MCP authorization flow when its invocation finishes ([#8449](https://github.com/langchain-ai/deepagents/issues/8449)) ([b1bb797](https://github.com/langchain-ai/deepagents/commit/b1bb7976e27802a770a20a2f2f3be92891b0fd51))
+* **talon:** prune stale deferred MCP selections on new operator turns ([#8448](https://github.com/langchain-ai/deepagents/issues/8448)) ([3047d17](https://github.com/langchain-ai/deepagents/commit/3047d173d9b02ffc79d0922afcd223bc84f698c0))
+* **talon:** report MCP load failure reasons ([#8428](https://github.com/langchain-ai/deepagents/issues/8428)) ([5b7c16a](https://github.com/langchain-ai/deepagents/commit/5b7c16ae80b44eb47602e533f817ba7ff3be5d40))
+
 ## [0.1.3](https://github.com/langchain-ai/deepagents/compare/deepagents-talon==0.1.2...deepagents-talon==0.1.3) (2026-12-12)
 
 ### ⚠ BREAKING CHANGES
