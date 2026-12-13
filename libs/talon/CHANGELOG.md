@@ -12,6 +12,13 @@
 * **talon:** prune stale deferred MCP selections on new operator turns ([#8448](https://github.com/langchain-ai/deepagents/issues/8448)) ([3047d17](https://github.com/langchain-ai/deepagents/commit/3047d173d9b02ffc79d0922afcd223bc84f698c0))
 * **talon:** report MCP load failure reasons ([#8428](https://github.com/langchain-ai/deepagents/issues/8428)) ([5b7c16a](https://github.com/langchain-ai/deepagents/commit/5b7c16ae80b44eb47602e533f817ba7ff3be5d40))
 
+### Dependencies
+
+- `deepagents-code`: `>=0.2.21,<1.0.0` → `>=0.2.24,<1.0.0`
+- `langchain-openai`: `>=1.8.8,<2.0.0` → `>=1.8.9,<2.0.0` (`history-openai` extra)
+- `langgraph`: `>=1.3.2,<2.0.0` → `>=1.3.3,<2.0.0`
+- `langgraph-sdk`: `>=0.4.16,<1.0.0` → `>=0.4.17,<1.0.0`
+
 ## [0.1.3](https://github.com/langchain-ai/deepagents/compare/deepagents-talon==0.1.2...deepagents-talon==0.1.3) (2026-12-12)
 
 ### ⚠ BREAKING CHANGES
