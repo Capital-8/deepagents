@@ -288,6 +288,8 @@ def answer(goals: Goals, channel: ChannelAdapter, goal: Goal, text: str) -> str:
             retry = _retry_selected(session, step.status, text)
             retire(goal, channel)
             goal.failures = 0
+            if retry:
+                goal.stalls = goal.rejected_waits = 0
             goal.status = "active" if retry else "paused"
             goals.save()
             return f"Goal {goal.number} {'continuing' if retry else 'paused'}."
@@ -305,7 +307,7 @@ def answer(goals: Goals, channel: ChannelAdapter, goal: Goal, text: str) -> str:
         )
     retire(goal, channel)
     goal.failures = 0
-    goal.stalls = 0
+    goal.stalls = goal.rejected_waits = 0
     goal.owner_answer = text
     goal.owner_answer_consumed = False
     goal.status = "active"
