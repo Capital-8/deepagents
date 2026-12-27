@@ -9,6 +9,11 @@
 
 * **sdk:** upgrade wcmatch to address CVE-2026-141598 ([#8840](https://github.com/langchain-ai/deepagents/issues/8840)) ([cc13ede](https://github.com/langchain-ai/deepagents/commit/cc13ede696302d7b92e85e5a5933179f38263a6d))
 
+### Dependencies
+
+- Added `bracex` `>=3.2.3`
+- `wcmatch`: `>=11.0,<12.0` → `>=13.0`
+
 ## [0.7.57](https://github.com/langchain-ai/deepagents/compare/deepagents==0.7.56...deepagents==0.7.57) (2026-12-26)
 
 ### Bug Fixes
