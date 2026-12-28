@@ -595,9 +595,9 @@ class TalonHost:
         )
         if command == chat_commands.HELP:
             self.goals.take_proposal(conversation_root, message)
-            await send_with_retry(
-                lambda: channel.send_message(channel_conversation_id, _HELP_MESSAGE)
-            )
+            topic = _command_argument(message.text).lower()
+            guide = chat_commands.GOAL_HELP if topic == "goal" else _HELP_MESSAGE
+            await send_with_retry(lambda: channel.send_message(channel_conversation_id, guide))
             return
 
         questions = self._pending_questions.get(self._agent_conversation_id(conversation_root))
