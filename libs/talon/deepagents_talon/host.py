@@ -1280,7 +1280,11 @@ class TalonHost:
                     ),
                 ),
                 goal_handler=self.goals.control(
-                    channel, route.message, turn.conversation_root, background=unattended
+                    channel,
+                    route.message,
+                    turn.conversation_root,
+                    session=agent_conversation_id,
+                    background=unattended,
                 ),
                 model=turn.model,
                 effort=turn.effort,
