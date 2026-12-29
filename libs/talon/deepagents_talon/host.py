@@ -226,7 +226,7 @@ class _Conversation:
     # None means no private session has ever tainted channel-supplied context.
     private: bool | None = None
 
-    def advance(self, private: bool | None = None) -> _Conversation:
+    def advance(self, *, private: bool | None = None) -> _Conversation:
         return _Conversation(self.reset + 1, self.private if private is None else private)
 
 
@@ -382,6 +382,7 @@ class TalonHost:
         self._history_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._history_roots: dict[str, tuple[str, str]] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._private_tasks: set[asyncio.Task[None]] = set()
         self._conversation_tasks: defaultdict[str, set[asyncio.Task[None]]] = defaultdict(set)
         self._generations: defaultdict[str, int] = defaultdict(int)
         self._blocked: set[str] = set()
@@ -410,7 +411,10 @@ class TalonHost:
         self._stopped = asyncio.Event()
         self._running = False
 
-    async def _agent_failure_message(self, conversation_id: str) -> str:
+    async def _agent_failure_message(self, turn: _Turn) -> str:
+        if turn.private:
+            return "The private turn failed. Check whether any tools ran before retrying."
+        conversation_id = turn.conversation_id
         check = getattr(self.agent, "has_tool_activity", None)
         try:
             if callable(check) and await check(conversation_id):
@@ -694,40 +698,34 @@ class TalonHost:
     ) -> bool:
         """Dispatch commands while the caller holds the conversation lock."""
         command = _command_name(message.text)
-        if command == chat_commands.PRIVACY:
-            reply = await self._privacy_command(channel, message, conversation_root)
-            await send_with_retry(lambda: channel.send_message(message.conversation_id, reply))
-        elif command == chat_commands.NEW:
-            await self._start_new_conversation(
-                channel,
-                message.conversation_id,
-                conversation_root=conversation_root,
-            )
-        elif command == chat_commands.STOP:
+        if command == chat_commands.STOP:
             await self._cancel_conversation(
                 channel,
                 self._agent_conversation_id(conversation_root),
                 reply_conversation_id=message.conversation_id,
             )
-        elif command == chat_commands.MCP_RELOAD:
+            return True
+        if command == chat_commands.MCP_RELOAD:
             await self._reload_mcp_configuration(channel, message.conversation_id)
+            return True
+        if command == chat_commands.PRIVACY:
+            reply = await self._privacy_command(channel, message, conversation_root)
+        elif command == chat_commands.NEW:
+            reply = await self._reset_conversation(conversation_root) or _NEW_CONVERSATION_MESSAGE
         elif command == chat_commands.CONTEXT_DOCTOR:
-            await self._context_doctor(channel, message.conversation_id, conversation_root)
+            reply = await self._context_doctor(conversation_root)
         elif command == chat_commands.PAIR:
             reply = await self._pair_command(channel, message, provider)
-            await send_with_retry(lambda: channel.send_message(message.conversation_id, reply))
         elif command == chat_commands.MODEL:
             reply = await self._model_command(channel, message)
-            await send_with_retry(lambda: channel.send_message(message.conversation_id, reply))
         elif command == chat_commands.EFFORT:
             reply = await self._effort_command(channel, message)
-            await send_with_retry(lambda: channel.send_message(message.conversation_id, reply))
         elif command == chat_commands.GOAL:
             reply = await self._goal_command(channel, message, conversation_root)
-            await send_with_retry(lambda: channel.send_message(message.conversation_id, reply))
         else:
             # Never forward retired commands to the agent as ordinary work.
             return command == "/planner"
+        await send_with_retry(lambda: channel.send_message(message.conversation_id, reply))
         return True
 
     async def _privacy_command(
@@ -741,7 +739,7 @@ class TalonHost:
                 return "Only an operator can change privacy mode."
             private = argument == "on"
             if private != self._is_private(root):
-                error = await self._reset_conversation(root, private)
+                error = await self._reset_conversation(root, private=private)
                 if error:
                     return error
         private = self._is_private(root)
@@ -759,7 +757,8 @@ class TalonHost:
         return (
             f"Privacy is {'on' if private else 'off'} for this conversation. "
             f"Tracing is {'on' if tracing else 'off'} and history is {'on' if history else 'off'}. "
-            f"{restart} Your chat platform, model provider and external tools may still retain data."
+            f"{restart} "
+            "Your chat platform, model provider and external tools may still retain data."
         )
 
     async def _goal_command(
@@ -771,6 +770,11 @@ class TalonHost:
             return "Deferred. Reply to the original prompt to decide later."
         if not _is_operator(channel, message):
             return "Only an operator can manage goals."
+        if self._is_private(conversation_root):
+            return (
+                "Goals persist across sessions. Leave privacy mode to manage them. "
+                "Existing goals keep running independently."
+            )
         # Unlike model names or pairing codes, objectives may span multiple lines.
         parts = message.text.split(maxsplit=1)
         return await self.goals.command(
@@ -874,9 +878,9 @@ class TalonHost:
             notes.append(f"Stopped {stopped} scheduled run(s) in progress.")
         return notes
 
-    async def _context_doctor(
-        self, channel: ChannelAdapter, chat: str, conversation_root: str
-    ) -> None:
+    async def _context_doctor(self, conversation_root: str) -> str:
+        if self._is_private(conversation_root):
+            return "Context diagnostics need saved checkpoints. Leave privacy mode to run them."
         if not isinstance(self.agent, ContextDoctorRuntime):
             report = "Context diagnostics are unavailable for this runtime."
         else:
@@ -892,7 +896,7 @@ class TalonHost:
             except Exception:  # noqa: BLE001  # Diagnostics must not disclose runtime errors.
                 logger.debug("Context diagnostics failed", exc_info=True)
                 report = "Could not build context diagnostics. Please try again."
-        await send_with_retry(lambda: channel.send_message(chat, report))
+        return report
 
     async def _model_command(self, channel: ChannelAdapter, message: ChannelMessage) -> str:
         """Show, list, or switch the assistant's model and return the reply."""
@@ -1069,6 +1073,7 @@ class TalonHost:
         generation = self._generations[conversation_id] + 1
         self._generations[conversation_id] = generation
         selected_model, selected_effort = self.turn_model_selection()
+        private = self._is_private(route.conversation_root)
         task = asyncio.create_task(
             self._run_agent_turn(
                 route,
@@ -1078,7 +1083,7 @@ class TalonHost:
                     route.provider,
                     generation,
                     recovery_degraded,
-                    private=self._is_private(route.conversation_root),
+                    private=private,
                     model=selected_model,
                     effort=selected_effort,
                 ),
@@ -1089,6 +1094,8 @@ class TalonHost:
         self._turn_senders.setdefault(conversation_id, set()).add(
             (_channel_key(channel, route.provider), message.sender_id)
         )
+        if private:
+            self._private_tasks.add(task)
         self._track_conversation_task(conversation_id, task)
         task.add_done_callback(
             lambda _done, root=route.conversation_root: self._schedule_idle_compaction(root),
@@ -1099,7 +1106,7 @@ class TalonHost:
     def _schedule_idle_compaction(self, conversation_root: str) -> None:
         """Restart the conversation's inactivity clock for automatic compaction."""
         compact = getattr(self.agent, "compact_idle_conversation", None)
-        if not self._running or not callable(compact):
+        if not self._running or not callable(compact) or self._is_private(conversation_root):
             return
         self._cancel_idle_compaction(conversation_root)
         task = asyncio.create_task(
@@ -1133,6 +1140,7 @@ class TalonHost:
         async with self._idle_delivery(conversation_root) as owner:
             if (
                 owner is None
+                or self._is_private(conversation_root)
                 or owner in self._blocked
                 or owner in self._pending_authorizations
                 or owner in self._authorization_flows
@@ -1222,22 +1230,19 @@ class TalonHost:
         self._background_retries[owner] = _BackgroundRetry(attempts, now + delay)
         return True
 
-    async def _prepare_agent_message(self, route: _BackgroundRoute) -> ChannelMessage:
+    async def _prepare_agent_message(self, route: _BackgroundRoute, turn: _Turn) -> ChannelMessage:
         message = route.message
+        if turn.private:
+            return message
         if not route.metadata.get("background_delivery"):
             message = await transcribe_voice_message(self.voice_transcriber, message)
         if isinstance(self.agent, InboundMediaRuntime):
             message = await self.agent.prepare_inbound_media(message, config=self.config)
         return _prepare_inbound_message(message)
 
-    async def _run_agent_turn(
-        self,
-        route: _BackgroundRoute,
-        turn: _Turn,
-    ) -> None:
-        channel = route.channel
-        agent_conversation_id = turn.conversation_id
-        message = await self._prepare_agent_message(route)
+    def _turn_metadata(
+        self, route: _BackgroundRoute, message: ChannelMessage, turn: _Turn
+    ) -> dict[str, object]:
         metadata: dict[str, object] = {
             "channel": turn.provider,
             "sender_id": message.sender_id,
@@ -1247,24 +1252,32 @@ class TalonHost:
             # host sets. A scheduled turn's cron identity is what its tools scope by.
             **route.metadata,
         }
-        # No scheduled turn reaches here: a job's run calls `_invoke_agent` directly, and
-        # its delegations finish inside that run rather than earning a delivery turn.
-        unattended = bool(route.metadata.get("background_delivery"))
         if turn.private:
             metadata.pop("history_chat", None)
             metadata.pop("history_channel", None)
         elif isinstance(self.agent, ConversationHistoryRuntime) and self.agent.history_enabled:
-            metadata["history_channel"] = _channel_key(channel, turn.provider)
+            metadata["history_channel"] = _channel_key(route.channel, turn.provider)
             metadata["history_chat"] = _history_chat(message, turn.provider)
         if turn.recovery_degraded:
             metadata["interruption_recovery"] = "failed"
         origin_conversation_id = message.conversation_id
-        if origin_conversation_id != agent_conversation_id:
+        if origin_conversation_id != turn.conversation_id:
             metadata["origin_conversation_id"] = origin_conversation_id
         content = build_model_content(message.text, dict(message.metadata))
         if content != message.text:
             metadata["model_content"] = content
+        return metadata
 
+    async def _run_agent_turn(
+        self,
+        route: _BackgroundRoute,
+        turn: _Turn,
+    ) -> None:
+        channel = route.channel
+        agent_conversation_id = turn.conversation_id
+        message = await self._prepare_agent_message(route, turn)
+        metadata = self._turn_metadata(route, message, turn)
+        unattended = bool(route.metadata.get("background_delivery"))
         operator = not unattended and _is_operator(channel, route.message)
 
         typing_task = asyncio.create_task(
@@ -1335,7 +1348,7 @@ class TalonHost:
                     and self._turn_reaches_chat(turn, agent_conversation_id)
                 ),
                 message_handler=message_handler,
-                breakout_handler=breakout_handler,
+                breakout_handler=None if turn.private else breakout_handler,
                 question_handler=question_handler,
                 file_handler=self._file_handler(
                     channel,
@@ -1346,7 +1359,9 @@ class TalonHost:
                         and self._files_allowed(route.parent_goal)
                     ),
                 ),
-                goal_handler=self.goals.control(
+                goal_handler=None
+                if turn.private
+                else self.goals.control(
                     channel,
                     route.message,
                     turn.conversation_root,
@@ -1359,7 +1374,7 @@ class TalonHost:
             )
             suppress_result = agent_conversation_id in self._terminal_authorizations
         except Exception as error:  # noqa: BLE001  # _invoke_agent logged the traceback for operators
-            text = await self._agent_failure_message(agent_conversation_id)
+            text = await self._agent_failure_message(turn)
             if _is_model_unavailable(error):
                 text = (
                     f"Model {turn.model or getattr(self.agent, 'default_model', 'default')} "
@@ -1820,34 +1835,23 @@ class TalonHost:
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception(
-                "Unhandled agent error in conversation %s",
-                conversation_id,
-            )
+            if not private:
+                logger.exception("Unhandled agent error in conversation %s", conversation_id)
             raise
 
-    async def _start_new_conversation(
-        self,
-        channel: ChannelAdapter,
-        conversation_id: str,
-        *,
-        conversation_root: str,
-    ) -> None:
-        error = await self._reset_conversation(conversation_root)
-        await send_with_retry(
-            lambda: channel.send_message(conversation_id, error or _NEW_CONVERSATION_MESSAGE)
-        )
-
-    async def _reset_conversation(self, root: str, private: bool | None = None) -> str | None:
+    async def _reset_conversation(self, root: str, *, private: bool | None = None) -> str | None:
         current = self._agent_conversation_id(root)
-        outcome = await self._cancel_conversation_tasks(current)
-        if outcome is _CancelOutcome.TIMEOUT:
-            return _CANCEL_TIMEOUT_MESSAGE
-        if self._is_private(root) and isinstance(self.agent, PrivateRuntime):
-            await self.agent.discard_private(current)
-        state = self._conversations.get(root, _Conversation()).advance(private)
-        conversations = {**self._conversations, root: state}
-        _save_conversations(self.config.conversation_state_path, conversations)
+        try:
+            outcome = await self._cancel_conversation_tasks(current)
+            if outcome is _CancelOutcome.TIMEOUT:
+                return _CANCEL_TIMEOUT_MESSAGE
+            if self._is_private(root) and isinstance(self.agent, PrivateRuntime):
+                await self.agent.discard_private(current)
+            state = self._conversations.get(root, _Conversation()).advance(private=private)
+            conversations = {**self._conversations, root: state}
+            _save_conversations(self.config.conversation_state_path, conversations)
+        except Exception:  # noqa: BLE001  # A failed reset must never acknowledge the new mode.
+            return "Could not reset this conversation. Privacy is unchanged. Please retry."
         self._conversations = conversations
         return None
 
@@ -1886,6 +1890,7 @@ class TalonHost:
             if had_workers and outcome is _CancelOutcome.NONE:
                 outcome = _CancelOutcome.SUCCESS
         self._background_routes.pop(conversation_id, None)
+        self._background_retries.pop(conversation_id, None)
         return outcome
 
     async def _cancel_active(
@@ -1897,6 +1902,7 @@ class TalonHost:
         user_interrupted: bool = False,
         request_cancel: bool = True,
     ) -> _CancelOutcome:
+        private = task in self._private_tasks
         if request_cancel:
             self._generations[conversation_id] += 1
             task.cancel(USER_INTERRUPTED if user_interrupted else None)
@@ -1912,7 +1918,7 @@ class TalonHost:
                 if remaining <= 0:
                     return self._mark_cancellation_timeout(conversation_id)
                 await asyncio.wait_for(
-                    self.agent.recover_interrupted(conversation_id),
+                    self._recover_turn(conversation_id, private=private),
                     timeout=remaining,
                 )
         except TimeoutError:
@@ -1921,6 +1927,7 @@ class TalonHost:
             logger.exception(
                 "Failed to recover interrupted conversation %s",
                 stable_log_ref(conversation_id),
+                exc_info=not private,
             )
             return _CancelOutcome.DEGRADED
         log_event(
@@ -1929,6 +1936,13 @@ class TalonHost:
             conversation_ref=stable_log_ref(conversation_id),
         )
         return _CancelOutcome.SUCCESS
+
+    async def _recover_turn(self, conversation_id: str, *, private: bool) -> None:
+        if not private:
+            await self.agent.recover_interrupted(conversation_id)
+        elif isinstance(self.agent, PrivateRuntime):
+            with tracing_context(enabled=False, parent=False):
+                await self.agent.recover_private(conversation_id)
 
     def _mark_cancellation_timeout(
         self,
@@ -2429,7 +2443,11 @@ class TalonHost:
         self, channel: ChannelAdapter, message: ChannelMessage, root: str
     ) -> bool:
         # A deferred prompt can still receive an explicit reply while another is active.
-        if _is_operator(channel, message) and await self.goals.reply(channel, message, root):
+        if (
+            not self._is_private(root)
+            and _is_operator(channel, message)
+            and await self.goals.reply(channel, message, root)
+        ):
             return True
         key = self._agent_conversation_id(root)
         if await self._intercept_tool_approval_reply(channel, message, key):
@@ -2659,6 +2677,8 @@ class TalonHost:
         conversation_id: str,
         task: asyncio.Task[None],
     ) -> None:
+        private = task in self._private_tasks
+        self._private_tasks.discard(task)
         tasks = self._conversation_tasks.get(conversation_id)
         if tasks is not None:
             tasks.discard(task)
@@ -2672,7 +2692,7 @@ class TalonHost:
             logger.error(
                 "Unhandled channel task error in conversation %s",
                 conversation_id,
-                exc_info=(type(exc), exc, exc.__traceback__),
+                exc_info=None if private else (type(exc), exc, exc.__traceback__),
             )
 
     def _install_signal_handlers(self) -> Callable[[], None]:
@@ -2994,15 +3014,17 @@ def _load_conversations(path: Path) -> dict[str, _Conversation]:
         raise RuntimeError(msg) from exc
     msg = f"invalid conversation state in {path}"
     if not isinstance(state, dict):
-        raise RuntimeError(msg)
+        raise TypeError(msg)
     conversations = {}
     for root, value in state.items():
         # Legacy /new entries are bare counters. Both forms are saved atomically.
         reset = value.get("reset") if isinstance(value, dict) else value
         private = value.get("private") if isinstance(value, dict) else None
-        if isinstance(value, dict) and not isinstance(private, bool):
-            raise RuntimeError(msg)
-        if type(reset) is not int or reset < 1:
+        if (
+            type(reset) is not int
+            or reset < 1
+            or (isinstance(value, dict) and not isinstance(private, bool))
+        ):
             raise RuntimeError(msg)
         conversations[root] = _Conversation(reset, private)
     return conversations

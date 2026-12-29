@@ -7,10 +7,19 @@ from deepagents_talon.channels.base import ChannelExposure
 from deepagents_talon.host import TalonHost
 from deepagents_talon.interfaces import ChannelMessage
 from tests.conftest import RecordingChannel
-from tests.test_host import ArchiveAgent, _config, _wait_for_sent_count
+from tests.test_host import (
+    ArchiveAgent,
+    BackgroundAgent,
+    ExplodingAgent,
+    _config,
+    _wait_for_request,
+    _wait_for_sent_count,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    import pytest
 
 
 class Chat(RecordingChannel):
@@ -35,13 +44,16 @@ async def test_participants_can_check_privacy_but_only_operators_can_change_it(
     try:
         status = await chat.ask("/privacy", "guest")
         assert "Privacy is off" in status
-        assert "Tracing is on" in status and "history is on" in status
+        assert "Tracing is on" in status
+        assert "history is on" in status
         assert "operator" in await chat.ask("/privacy on", "guest")
         assert "/privacy on" in await chat.ask("/privacy maybe")
         enabled = await chat.ask("/privacy@Bot on")
         assert "Privacy is on" in enabled
-        assert "Tracing is off" in enabled and "history is off" in enabled
-        assert "Restart" in enabled and "external tools" in enabled
+        assert "Tracing is off" in enabled
+        assert "history is off" in enabled
+        assert "Restart" in enabled
+        assert "external tools" in enabled
         assert "Privacy is on" in await chat.ask("/privacy", "guest")
         assert status in await chat.ask("/privacy off")
         assert not agent.requests
@@ -70,7 +82,9 @@ async def test_private_turns_follow_resets_restarts_and_repeated_commands(tmp_pa
     first, same, private, follow, fresh = agent.requests
     assert first.conversation_id == same.conversation_id != private.conversation_id
     assert private.conversation_id == follow.conversation_id != fresh.conversation_id
-    assert private.private and follow.private and fresh.private
+    assert private.private
+    assert follow.private
+    assert fresh.private
     assert "history_channel" not in private.metadata
     restarted = TalonHost(config=config, agent=agent, channels=[chat])
     await restarted.start()
@@ -80,8 +94,77 @@ async def test_private_turns_follow_resets_restarts_and_repeated_commands(tmp_pa
         assert "Tracing is off" in await chat.ask("/privacy off")
         await chat.ask("public")
         before, after = agent.requests[-2:]
-        assert before.private and not after.private
+        assert before.private
+        assert not after.private
         assert after.conversation_id not in {first.conversation_id, before.conversation_id}
         assert after.metadata["history_channel"] == "test"
     finally:
         await restarted.stop()
+
+
+async def test_failed_switch_keeps_previous_mode_until_retry(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    chat = Chat()
+    agent = ArchiveAgent()
+    host = TalonHost(config=config, agent=agent, channels=[chat])
+    await host.start()
+    try:
+        await chat.ask("/privacy on")
+        path = config.conversation_state_path
+        saved = path.rename(path.with_suffix(".bak"))
+        path.mkdir()
+        assert "Could not" in await chat.ask("/privacy off")
+        assert "Privacy is on" in await chat.ask("/privacy")
+        await chat.ask("still private")
+        assert agent.requests[-1].private
+        path.rmdir()
+        saved.rename(path)
+        assert "Privacy is off" in await chat.ask("/privacy off")
+        await chat.ask("restored")
+        assert not agent.requests[-1].private
+    finally:
+        await host.stop()
+
+
+async def test_switch_cancels_private_turn_worker_and_expected_reply(tmp_path: Path) -> None:
+    chat = Chat()
+    agent = BackgroundAgent()
+    host = TalonHost(config=_config(tmp_path), agent=agent, channels=[chat])
+    await host.start()
+    try:
+        await chat.ask("/privacy on")
+        await chat.receive("block")
+        await _wait_for_request(agent, "block")
+        session = agent.requests[-1].conversation_id
+        agent.background.expect(session, 60)
+        assert agent.background.deliver(session, "Worker", "sensitive result")
+        assert "Privacy is on" in await chat.ask("/privacy")
+        assert "Privacy is on" in await chat.ask("/privacy on")
+        assert agent.background.expects(session)
+        assert "Privacy is off" in await chat.ask("/privacy off")
+        assert not agent.background.expects(session)
+        assert not agent.background.results(session)
+        assert session not in agent.recoveries
+        assert await chat.ask("normal") == "reply:normal"
+        assert not agent.requests[-1].private
+        assert not any("sensitive result" in text for _, text in chat.sent)
+    finally:
+        await host.stop()
+
+
+async def test_private_failures_stay_out_of_logs_and_durable_goal_commands(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    chat = Chat()
+    agent = ExplodingAgent()
+    host = TalonHost(config=_config(tmp_path), agent=agent, channels=[chat])
+    await host.start()
+    try:
+        await chat.ask("/privacy on")
+        await chat.ask("private input")
+        assert "sensitive upstream detail" not in caplog.text
+        assert "privacy" in await chat.ask("/goal store sensitive input")
+        assert "privacy" in await chat.ask("/status")
+        assert len(agent.requests) == 1
+    finally:
+        await host.stop()
