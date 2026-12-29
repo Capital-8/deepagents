@@ -1073,13 +1073,19 @@ class DiscordChannel:
         if not inbound.is_dm:
             # Only after admission, so a refused mention leaves no thread behind.
             message = await self._route_guild_message(message, inbound)
-        message = await self._prepare_inbound_media(message, inbound.attachments)
         log_debug_event(
             logger,
             "discord.inbound.message.dispatching",
             has_media=bool(message.metadata.get("has_media")),
         )
-        await dispatch_message(self._handler, message, provider="Discord")
+        await dispatch_message(
+            self._handler,
+            message,
+            provider="Discord",
+            prepare_media=(lambda: self._prepare_inbound_media(message, inbound.attachments))
+            if inbound.attachments
+            else None,
+        )
         log_debug_event(logger, "discord.inbound.message.dispatched")
 
     def _is_guild_turn(self, inbound: _DiscordInboundMessage) -> bool:

@@ -1015,13 +1015,19 @@ class SlackChannel:
                     message_id=message.message_id,
                     metadata={**message.metadata, "slack_thread_context": context},
                 )
-        message = await self._prepare_inbound_media(message, inbound.files)
         log_debug_event(
             logger,
             "slack.inbound.message.dispatching",
             has_media=bool(message.metadata.get("has_media")),
         )
-        await dispatch_message(self._handler, message, provider="Slack")
+        await dispatch_message(
+            self._handler,
+            message,
+            provider="Slack",
+            prepare_media=(lambda: self._prepare_inbound_media(message, inbound.files))
+            if inbound.files
+            else None,
+        )
         log_debug_event(logger, "slack.inbound.message.dispatched")
 
     async def _offer_pairing(self, message: ChannelMessage, inbound: _SlackInboundMessage) -> None:
