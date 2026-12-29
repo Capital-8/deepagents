@@ -17,11 +17,11 @@ from itertools import islice
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit, urlunsplit
 
+import langsmith
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import BaseMessage
 from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tracers.context import tracing_v2_callback_var
-from langsmith import tracing_context
 from langsmith.utils import tracing_is_enabled
 
 from deepagents_talon._flags import parse_flag
@@ -420,7 +420,7 @@ def ambient_tracing_enabled() -> bool:
 def suppress_tracing() -> Generator[None]:
     """Isolate private runs from ambient traces and inherited callbacks."""
     with (
-        tracing_context(enabled=False, parent=False),
+        langsmith.tracing_context(enabled=False, parent=False),
         tracing_v2_callback_var.set(None),
         var_child_runnable_config.set(None),
     ):
@@ -470,7 +470,7 @@ def langsmith_trace_context(
     if isinstance(trigger, str):
         tags.append(f"trigger:{trigger}")
 
-    with tracing_context(
+    with langsmith.tracing_context(
         project_name=env.get("LANGSMITH_PROJECT", DEFAULT_LANGSMITH_PROJECT),
         tags=tags,
         metadata=trace_metadata,
