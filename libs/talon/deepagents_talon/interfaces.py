@@ -168,6 +168,7 @@ class AgentRequest:
             `None` for the runtime's default. Set only by the host, never from
             channel metadata.
         effort: Reasoning control captured by the host for this turn's model.
+        private: Host-selected memory-only mode for this turn.
         can_continue: Host check that an interactive turn still owns its conversation.
     """
 
@@ -209,6 +210,7 @@ class AgentRequest:
     goal_seed: Sequence[BaseMessage] = field(default=(), kw_only=True, repr=False)
     model: str | None = field(default=None, kw_only=True)
     effort: str | None = field(default=None, kw_only=True)
+    private: bool = field(default=False, kw_only=True)
     can_continue: Callable[[], bool] | None = field(
         default=None, kw_only=True, repr=False, compare=False
     )
@@ -367,6 +369,17 @@ class AgentRuntime(Protocol):
 
     async def recover_interrupted(self, conversation_id: str) -> None:
         """Record an interrupted turn after its latest committed checkpoint."""
+
+
+@runtime_checkable
+class PrivateRuntime(Protocol):
+    """Runtime supporting memory-only conversations isolated from host history."""
+
+    async def discard_private(self, conversation_id: str) -> None:
+        """Forget the private conversation on reset or exit."""
+
+    async def recover_private(self, conversation_id: str) -> None:
+        """Repair an interrupted private conversation in memory."""
 
 
 @runtime_checkable
