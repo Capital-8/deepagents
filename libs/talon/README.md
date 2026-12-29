@@ -86,12 +86,13 @@ The assistant's `skills/` and `memory/` directories stay on the host so skills a
 
 ## Conversation history
 
-Talon archives channel conversations in `checkpoints.sqlite` without automatic
+By default, Talon archives channel conversations in `checkpoints.sqlite` without automatic
 expiry. The agent can list, search, and read past sessions in bounded pages,
 restricted to the current channel and chat. History survives context compaction;
 text, tool-call arguments, and distinct message revisions are retained.
 
-- `/new` starts a fresh context while keeping earlier sessions searchable.
+- `/new` clears the current context. Earlier normal sessions remain searchable.
+- [Privacy mode](#privacy-mode) keeps new turns in memory and disables LangSmith tracing.
 - To delete all of a chat's sessions and checkpoints, stop Talon and run
   `deepagents-talon history reset <channel> <chat> --confirm <channel>:<chat>` on its host.
   `<chat>` is the DM or chat ID, or the parent channel ID for Slack and Discord
@@ -429,7 +430,7 @@ AGENT_MODEL=<provider>:<model-id> \
 uv run --directory libs/talon deepagents-talon --discord
 ```
 
-Talon's commands are also registered as native Discord slash commands, so typing `/` in a chat with the bot offers `/help`, `/new`, `/stop`, `/mcp-reload`, `/status`, and `/model` with autocomplete. The reply arrives as that command's own response rather than as a separate message.
+Talon's commands are also registered as native Discord slash commands, so typing `/` in a chat with the bot offers `/help`, `/new`, `/privacy`, `/stop`, `/mcp-reload`, `/status`, and `/model` with autocomplete. The reply arrives as that command's own response rather than as a separate message.
 
 Registration needs the **`applications.commands`** scope alongside `bot` in the bot's invite URL. A bot invited with only `bot` still receives messages, but a guild-scoped registration is rejected. Registration runs once per process, the first time the Gateway reports ready; a failure is logged and leaves the channel connected and usable. Because Discord requires a response to every slash command, an invocation that the exposure policy refuses now receives a brief private refusal, where a typed command is silently ignored — slash commands are visible to anyone who can see the bot, so the exposure policy, not their visibility, is what restricts use.
 
@@ -498,7 +499,7 @@ A direct message with the bot is one conversation. In channels the bot answers o
 
 When mentioned in an existing channel thread, Talon includes bounded preceding replies from configured operators and allowlisted users as model context. By default, replies from other senders are excluded, even in open or channel-allowlist exposure. Set `DEEPAGENTS_TALON_SLACK_INCLUDE_OTHER_THREAD_PARTICIPANTS=1` to include other humans' and bots' messages, such as a root question addressed to a different bot; the default is `0`. This changes historical context only, not who may trigger Talon. Enable it only where you trust every participant, including external Slack Connect participants: their messages can influence an agent using the operator's shell, MCP tools, and credentials. Escaping and labeling history as context do not prevent prompt injection. OAuth callback messages remain excluded. Existing installations must add `channels:history` (public channels) and `groups:history` (private channels) to the bot scopes and reinstall the app. If fetching history fails or exceeds the retrieval limit, Talon tells the model history is unavailable rather than supplying stale replies.
 
-Slack treats any message that starts with `/` as a slash command, so Talon's commands are reached through the single `/talon` command: `/talon new`, `/talon stop`, `/talon mcp-reload`, `/talon status`, and `/talon help` (the default when no argument is given). The command can have any name: an app that names it `/talon-dev` in its manifest uses `/talon-dev new`, and so on. Anything after the command name is passed along as typed, so `/talon model <provider>:<model>` behaves like `/model <provider>:<model>`. A slash command carries no thread, so `/talon` works only in a direct message with the bot. In a channel thread, mention the bot followed by the command instead, for example `@Talon /new`. Refusals from `/talon`, including one from the exposure policy, are shown only to the invoking user.
+Slack treats any message that starts with `/` as a slash command, so Talon's commands are reached through the single `/talon` command: `/talon new`, `/talon privacy`, `/talon stop`, `/talon mcp-reload`, `/talon status`, and `/talon help` (the default when no argument is given). The command can have any name: an app that names it `/talon-dev` in its manifest uses `/talon-dev new`, and so on. Anything after the command name is passed along as typed, so `/talon model <provider>:<model>` behaves like `/model <provider>:<model>`. A slash command carries no thread, so `/talon` works only in a direct message with the bot. In a channel thread, mention the bot followed by the command instead, for example `@Talon /new`. Refusals from `/talon`, including one from the exposure policy, are shown only to the invoking user.
 
 `DEEPAGENTS_TALON_SLACK_OPERATOR_ID` accepts one or more comma-separated Slack user IDs (member IDs starting with `U`) for `self` exposure, the default mode. In `allowlist` mode, `DEEPAGENTS_TALON_SLACK_ALLOWLIST_USERS` allows DMs from specific user IDs, and `DEEPAGENTS_TALON_SLACK_ALLOWLIST_CHATS` allows mentions in specific channel IDs, covering every thread in them. `open` mode also requires `DEEPAGENTS_TALON_SLACK_OPEN_ACK=allow-arbitrary-senders`. Reactions are accepted only from operators and allowlisted users; a 👍 (`:+1:`, `:thumbsup:`, or `:thumbsup_all:`) or 👎 reaction on an approval prompt approves or rejects it, as on other channels. To finish an MCP OAuth sign-in, paste the callback URL into the DM, or into the thread after mentioning the bot.
 
@@ -534,7 +535,7 @@ LANGSMITH_API_KEY=...
 LANGSMITH_PROJECT=deepagents-talon
 ```
 
-When enabled, Talon wraps each agent run in a LangSmith tracing context with assistant id, conversation id, trigger metadata, and source message metadata.
+When enabled, Talon wraps each non-private agent run in a LangSmith tracing context with assistant id, conversation id, trigger metadata, and source message metadata.
 
 ## Chat commands
 
@@ -543,7 +544,7 @@ while continuing to work. Updates do not end the turn; the final reply is sent
 normally. The destination is fixed by the host, and sending is disabled once the
 originating turn finishes or is superseded. Runs without a channel cannot send updates.
 
-Send `/help` for a brief guide to Talon, its built-in commands (`/new`, `/stop`,
+Send `/help` for a brief guide to Talon, its built-in commands (`/new`, `/privacy`, `/stop`,
 `/goal`, `/mcp-reload`, `/status`, `/model`, and `/effort`), and using MCP configuration and OAuth through chat. Help does
 not interrupt current work or consume a pending approval or sign-in response.
 
@@ -571,6 +572,34 @@ Commands work as ordinary message text on every channel, and are case-insensitiv
 with an optional `@bot` suffix. On Discord they are additionally registered as
 native slash commands, so typing `/` offers them with autocomplete and the reply
 arrives as that command's own response; see [Discord](#discord) below.
+
+### Privacy mode
+
+Anyone admitted to the conversation can send `/privacy` to check tracing and
+history. An operator can send `/privacy on` or `/privacy off`. Wait for confirmation
+before sending sensitive text. In Slack DMs use `/talon privacy on`. In Slack or
+Discord threads mention the bot with `@Talon /privacy on`. Discord also offers
+`/privacy` as a slash command in the thread.
+
+The setting applies to everyone in this DM or thread. Switching modes starts
+fresh. Repeating the current setting preserves context. While private, Talon
+keeps follow-ups in memory, skips LangSmith and saves no conversation history.
+Use `/new` to clear context during long chats. Both `/new` and restarts keep
+privacy on and clear private context. Turning privacy off restores host defaults.
+To avoid replaying private text, Talon omits channel-provided thread history
+from model context in Slack and Discord threads that have used privacy mode,
+even after exit or restart.
+
+Private chat is text only. Attachments, Workers, history tools, file access,
+external tools, new goals and schedules are unavailable. Custom middleware
+and [hooks](HOOKS.md) that require a transcript can prevent private turns.
+Existing goals and scheduled jobs continue independently. Leave privacy mode
+before replying to prompts from persistent goals.
+
+Privacy leaves earlier records and external actions intact.
+Your chat platform, model provider and external services may still retain data.
+If you run the WhatsApp bridge separately, update it with Talon. Older bridges
+save attachments before Talon can check privacy.
 
 ## Conversation goals
 
