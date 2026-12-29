@@ -256,3 +256,19 @@ async def test_runtime_without_private_support_cannot_confirm_or_resume_private_
         assert "Privacy is off" in await chat.ask("/privacy off")
     finally:
         await restarted.stop()
+
+
+async def test_text_metadata_is_not_an_attachment(tmp_path: Path) -> None:
+    chat = Chat("whatsapp")
+    agent = PrivateAgent()
+    host = TalonHost(config=_config(tmp_path), agent=agent, channels=[chat])
+    await host.start()
+    try:
+        await chat.ask("/privacy on")
+        await host.receive_message(
+            chat, ChannelMessage("chat", "text", "owner", metadata={"media_type": "chat"})
+        )
+        await _wait_for_sent_count(chat, 2)
+        assert chat.sent[-1] == ("chat", "reply:text")
+    finally:
+        await host.stop()

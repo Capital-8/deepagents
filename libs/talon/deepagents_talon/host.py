@@ -658,7 +658,11 @@ class TalonHost:
             async with self._conversation_lock(conversation_root):
                 agent_conversation_id = self._agent_conversation_id(conversation_root)
                 if self._is_private(conversation_root) and (
-                    prepare or message.metadata.get("media_type")
+                    prepare is not None
+                    or any(
+                        message.metadata.get(key)
+                        for key in ("has_media", "media_paths", "media_path", "voice_path")
+                    )
                 ):
                     await _decline_media(channel, channel_conversation_id)
                     return
