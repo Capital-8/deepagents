@@ -30,6 +30,8 @@ const webVersionCacheUrl = process.env.WHATSAPP_WEB_VERSION_CACHE_URL;
 
 const ACK_TIMEOUT_MS = 60 * 1000;
 const MAX_CACHED_SENT_MESSAGES = 200;
+const MAX_PENDING_DOWNLOADS = 256;
+const DOWNLOAD_TTL_MS = 10 * 60 * 1000;
 
 let status = "disconnected";
 let botId = null;
@@ -246,7 +248,7 @@ async function enqueueMessage(message, fromSelf) {
     messageId,
     has_media: Boolean(message.hasMedia),
     hasMedia: Boolean(message.hasMedia),
-    download: message.hasMedia ? () => downloadMessageMedia(message) : undefined,
+    expectedSize: messageMediaSize(message),
     from_self: fromSelf,
     fromSelf,
     self_chat: selfChat,
@@ -355,24 +357,22 @@ async function safeGetContact(message) {
   }
 }
 
-async function downloadMessageMedia(message) {
-  if (!message.hasMedia) {
-    return [];
-  }
+async function downloadMessageMedia(messageId, { expectedSize, type }) {
   try {
-    const messageId = serializedId(message.id) || String(Date.now());
-    const expectedSize = messageMediaSize(message);
     if (expectedSize !== null && expectedSize > maxMediaBytes) {
       console.log(
         `[bridge] Skipping oversized media; bytes=${expectedSize} maxBytes=${maxMediaBytes}`,
       );
       return [];
     }
-    const media = await downloadMedia(client.pupPage, message);
+    const media = await downloadMedia(client.pupPage, {
+      hasMedia: true,
+      id: { _serialized: messageId },
+    });
     if (!media || !media.data) {
       return [];
     }
-    const extension = mediaExtension(media.mimetype, message.type);
+    const extension = mediaExtension(media.mimetype, type);
     const fileName = `${Date.now()}_${messageId.replace(/[^A-Za-z0-9]/g, "_")}.${extension}`;
     const filePath = path.join(mediaDir, fileName);
     const size = decodedBase64Size(media.data);
@@ -573,11 +573,22 @@ async function handle(req, res) {
     }
 
     if (req.method === "GET" && req.url === "/messages") {
-      // The host authorizes downloads while processing this batch, before the next poll.
-      pendingDownloads.clear();
-      const batch = queue.splice(0, queue.length);
+      // A chat can still be processing earlier messages when the host polls again.
+      const now = Date.now();
+      for (const [id, download] of pendingDownloads) {
+        if (download.expires <= now) pendingDownloads.delete(id);
+      }
+      const batch = queue.splice(0, MAX_PENDING_DOWNLOADS);
       for (const entry of batch) {
-        if (entry.download) pendingDownloads.set(entry.message_id, entry.download);
+        const { expectedSize } = entry;
+        delete entry.expectedSize;
+        if (!entry.has_media) continue;
+        pendingDownloads.set(entry.message_id, {
+          expectedSize, type: entry.message_type, expires: now + DOWNLOAD_TTL_MS,
+        });
+        if (pendingDownloads.size > MAX_PENDING_DOWNLOADS) {
+          pendingDownloads.delete(pendingDownloads.keys().next().value);
+        }
       }
       sendJson(res, 200, batch);
       return;
@@ -592,7 +603,9 @@ async function handle(req, res) {
       const { message_id } = await readJson(req);
       const download = pendingDownloads.get(message_id);
       pendingDownloads.delete(message_id);
-      const media = download ? await download() : [];
+      const media = download && download.expires > Date.now()
+        ? await downloadMessageMedia(message_id, download)
+        : [];
       sendJson(res, 200, {
         media_paths: media.map((item) => item.path),
         media_mime_types: media.map((item) => item.mimeType),

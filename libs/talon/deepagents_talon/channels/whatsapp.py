@@ -19,6 +19,7 @@ from http import HTTPStatus
 from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
+from weakref import WeakValueDictionary
 
 import httpx
 
@@ -64,6 +65,7 @@ DEFAULT_POLL_INTERVAL_SECONDS = 1.0
 DEFAULT_HEALTH_INTERVAL_SECONDS = 5.0
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 10.0
 _MEDIA_DOWNLOAD_TIMEOUT_SECONDS = 300.0
+_MAX_PENDING_MESSAGES = 64
 DEFAULT_BRIDGE_START_TIMEOUT_SECONDS = 10.0
 DEFAULT_BOT_HEADER = "deepagents bot"
 DEFAULT_BRIDGE_TOKEN_BYTES = 32
@@ -609,69 +611,69 @@ class WhatsAppChannel:
         self._failed_health_checks = 0
 
     async def _poll_messages(self) -> None:
-        while not self._stopped.is_set():
-            try:
-                payload = await self._transport.get("/messages")
-                messages = _parse_messages(payload)
-                if messages:
-                    log_debug_event(
-                        logger,
-                        "whatsapp.poll.batch.received",
-                        message_count=len(messages),
-                    )
-                accepted = 0
-                for message in messages:
-                    if message.metadata.get("event_type") == "reaction":
-                        accepted += await self._dispatch_reaction(message)
-                        continue
-                    if _allows_whatsapp_message(self.config.exposure, message):
-                        accepted += 1
-                        checked = _enforce_inbound_media_cap(
-                            message,
-                            max_bytes=self.config.max_media_bytes,
-                        )
-                        log_debug_event(
-                            logger,
-                            "whatsapp.inbound.message.dispatching",
-                            has_media=bool(checked.metadata.get("has_media")),
-                            media_type=checked.metadata.get("media_type"),
-                            quoted_message_id_present=(
-                                checked.metadata.get("quoted_message_id") is not None
-                            ),
-                            quoted_participant_present=(
-                                checked.metadata.get("quoted_participant") is not None
-                            ),
-                            reply_context_status=checked.metadata.get("reply_context_status"),
-                            text_chars=len(checked.text),
-                        )
-                        await dispatch_message(
-                            self._handler,
-                            checked,
-                            provider="WhatsApp",
-                            prepare_media=partial(self._prepare_inbound_media, checked)
-                            if checked.metadata.get("has_media")
-                            else None,
-                        )
-                        log_debug_event(logger, "whatsapp.inbound.message.dispatched")
-                    else:
-                        log_debug_event(
-                            logger,
-                            "whatsapp.inbound.message.rejected",
-                            exposure=self.config.exposure.mode.value,
-                            has_media=bool(message.metadata.get("has_media")),
-                            text_chars=len(message.text),
-                        )
-                if messages:
-                    log_debug_event(
-                        logger,
-                        "whatsapp.poll.batch.completed",
-                        accepted_count=accepted,
-                        rejected_count=len(messages) - accepted,
-                    )
-            except _WhatsAppBridgeError:
-                logger.exception("Failed to poll WhatsApp bridge messages")
-                log_debug_event(logger, "whatsapp.poll.failed")
-            await asyncio.sleep(self.config.poll_interval_seconds)
+        # A fair lock preserves arrival order per chat, including across poll batches.
+        locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        slots = asyncio.Semaphore(_MAX_PENDING_MESSAGES)
+        async with asyncio.TaskGroup() as tasks:
+            while not self._stopped.is_set():
+                try:
+                    messages = _parse_messages(await self._transport.get("/messages"))
+                    for message in messages:
+                        await slots.acquire()
+                        lock = locks.setdefault(message.conversation_id, asyncio.Lock())
+                        tasks.create_task(self._dispatch_ordered(message, lock, slots))
+                except _WhatsAppBridgeError:
+                    logger.exception("Failed to poll WhatsApp bridge messages")
+                    log_debug_event(logger, "whatsapp.poll.failed")
+                await asyncio.sleep(self.config.poll_interval_seconds)
+
+    async def _dispatch_ordered(
+        self, message: ChannelMessage, lock: asyncio.Lock, slots: asyncio.Semaphore
+    ) -> None:
+        try:
+            async with lock:
+                if message.metadata.get("event_type") == "reaction":
+                    await self._dispatch_reaction(message)
+                else:
+                    await self._dispatch_message(message)
+        except Exception:  # noqa: BLE001  # A bad event must not cancel other chats.
+            logger.warning("Failed to dispatch WhatsApp message")
+        finally:
+            slots.release()
+
+    async def _dispatch_message(self, message: ChannelMessage) -> None:
+        if not _allows_whatsapp_message(self.config.exposure, message):
+            log_debug_event(
+                logger,
+                "whatsapp.inbound.message.rejected",
+                exposure=self.config.exposure.mode.value,
+                has_media=bool(message.metadata.get("has_media")),
+                text_chars=len(message.text),
+            )
+            return
+        checked = _enforce_inbound_media_cap(
+            message,
+            max_bytes=self.config.max_media_bytes,
+        )
+        log_debug_event(
+            logger,
+            "whatsapp.inbound.message.dispatching",
+            has_media=bool(checked.metadata.get("has_media")),
+            media_type=checked.metadata.get("media_type"),
+            quoted_message_id_present=(checked.metadata.get("quoted_message_id") is not None),
+            quoted_participant_present=(checked.metadata.get("quoted_participant") is not None),
+            reply_context_status=checked.metadata.get("reply_context_status"),
+            text_chars=len(checked.text),
+        )
+        await dispatch_message(
+            self._handler,
+            checked,
+            provider="WhatsApp",
+            prepare_media=partial(self._prepare_inbound_media, checked)
+            if checked.metadata.get("has_media")
+            else None,
+        )
+        log_debug_event(logger, "whatsapp.inbound.message.dispatched")
 
     async def _prepare_inbound_media(self, message: ChannelMessage) -> ChannelMessage:
         if message.metadata.get("media_paths") or not message.message_id:

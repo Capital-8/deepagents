@@ -3,6 +3,8 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
+import pytest
+
 from deepagents_talon.channels.base import ChannelExposure
 from deepagents_talon.host import TalonHost
 from deepagents_talon.interfaces import ChannelMessage, ChannelStatus, SendResult
@@ -19,8 +21,6 @@ from tests.test_host import (
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import pytest
 
 
 class PrivateSupport:
@@ -297,10 +297,11 @@ async def test_failed_interruption_recovery_does_not_confirm_a_switch(tmp_path: 
         await host.stop()
 
 
-async def test_undelivered_exit_keeps_privacy_across_restart(tmp_path: Path) -> None:
+@pytest.mark.parametrize("failed", ["Leaving privacy mode", "Privacy is off"])
+async def test_undelivered_exit_keeps_privacy_across_restart(tmp_path: Path, failed: str) -> None:
     class UnreachableChat(Chat):
         async def send_message(self, conversation_id: str, text: str) -> SendResult:
-            if "Privacy is off" in text:
+            if failed in text:
                 return SendResult(success=False)
             return await super().send_message(conversation_id, text)
 
@@ -322,3 +323,26 @@ async def test_undelivered_exit_keeps_privacy_across_restart(tmp_path: Path) -> 
         assert "Privacy is on" in await chat.ask("/privacy")
     finally:
         await restarted.stop()
+
+
+async def test_failed_exit_write_never_announces_normal_mode(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+
+    class StorageFailure(Chat):
+        async def send_message(self, conversation_id: str, text: str) -> SendResult:
+            if len(self.sent) == 1:
+                path = config.conversation_state_path
+                path.rename(path.with_suffix(".bak"))
+                path.mkdir()
+            return await super().send_message(conversation_id, text)
+
+    chat = StorageFailure()
+    host = TalonHost(config=config, agent=PrivateAgent(), channels=[chat])
+    await host.start()
+    try:
+        await chat.ask("/privacy on")
+        assert "Could not" in await chat.ask("/privacy off")
+        assert all("Privacy is off" not in text for _, text in chat.sent)
+        assert "Privacy is on" in await chat.ask("/privacy")
+    finally:
+        await host.stop()

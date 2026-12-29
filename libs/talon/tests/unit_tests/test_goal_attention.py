@@ -605,3 +605,17 @@ async def test_private_replies_leave_existing_goal_waiting_until_exit(
         await until(lambda: len(agent.requests) == 2)
         assert "Postgres" in agent.requests[-1].text
         assert "private-answer" not in agent.requests[-1].text
+
+
+async def test_old_goal_does_not_take_an_unquoted_private_answer(
+    tmp_path: Path, chat: Chat
+) -> None:
+    async with running(tmp_path, chat) as (_, agent):
+        await chat.say("db", "/goal choose storage")
+        await until(lambda: bool(chat.prompts("db", "Which database?")))
+        await chat.say("db", "/privacy on")
+        await chat.say("db", "ask me")
+        await until(lambda: bool(chat.prompts("db", "Which format?")))
+        await chat.say("db", "2")
+        await until(lambda: bool(agent.answers))
+        assert agent.answers == [(Answer(("CSV",)),)]

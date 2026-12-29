@@ -368,13 +368,14 @@ async def reply(goals: Goals, channel: ChannelAdapter, message: ChannelMessage, 
             quoted is not None and quoted != item.message_id
         ):
             continue
-        targeted = quoted is not None
+        private = goals.host.is_private(root)
         code, _, word = text.partition(" ")
-        if not targeted and not (
-            code == item.code if item.approval else _structured_reply(item, text)
-        ):
+        addressed = (
+            code == item.code if item.approval else not private and _structured_reply(item, text)
+        )
+        if quoted is None and not addressed:
             continue
-        if goals.host.is_private(root):
+        if private:
             hint = "Goal replies are saved. Use /privacy off before replying to this prompt."
             await send_with_retry(partial(channel.send_message, goal.chat, hint))
             return True

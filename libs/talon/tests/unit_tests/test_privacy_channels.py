@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
-    from deepagents_talon.interfaces import ChannelAdapter
+    from deepagents_talon.interfaces import ChannelAdapter, ChannelMessage
 
     type Thread = tuple[
         ChannelAdapter, Callable[[str, str], Awaitable[None]], Sequence[tuple[str | None, ...]]
@@ -104,7 +104,8 @@ async def test_shared_thread_replay_after_privacy_exit_and_restart(
             host = TalonHost(config=config, agent=runtime, channels=[channel])
             await host.start()
             try:
-                for index, (text, context) in enumerate(messages):
+                for text, context in messages:
+                    index = len(replies)
                     await send(text, context)
                     async with asyncio.timeout(10):
                         while True:
@@ -335,3 +336,54 @@ async def test_whatsapp_download_allows_slow_media_without_delaying_other_calls(
             await transport.get("/health")
     finally:
         await transport.aclose()
+
+
+async def test_whatsapp_slow_media_preserves_chat_order_without_stalling_other_chats(
+    tmp_path: Path,
+) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    other = asyncio.Event()
+    complete = asyncio.Event()
+    received: list[str] = []
+
+    class Bridge(RecordingTransport):
+        async def post(self, path: str, payload: dict[str, object]) -> object:
+            if path == "/download-media":
+                started.set()
+                await release.wait()
+                return {"media_paths": ["photo.jpg"], "media_mime_types": ["image/jpeg"]}
+            return await super().post(path, payload)
+
+    async def receive(message: ChannelMessage) -> None:
+        received.append(message.text)
+        if message.text == "other":
+            other.set()
+        if message.text == "later":
+            complete.set()
+
+    sender = {"chat_id": "chat", "from_self": True, "self_chat": True, "user_id": "owner"}
+    photo = {**sender, "text": "photo", "message_id": "1", "has_media": True, "media_type": "image"}
+    transport = Bridge([photo])
+    channel = WhatsAppChannel(
+        WhatsAppChannelConfig(session_dir=tmp_path / "session", poll_interval_seconds=0.01),
+        transport=transport,
+    )
+    channel.set_message_handler(receive)
+    await channel.start()
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        transport.messages.extend(
+            [
+                {**sender, "text": "later"},
+                {**sender, "chat_id": "another", "text": "other"},
+            ]
+        )
+        await asyncio.wait_for(other.wait(), 2)
+        assert received == ["other"]
+        release.set()
+        await asyncio.wait_for(complete.wait(), 2)
+        assert received == ["other", "photo", "later"]
+    finally:
+        release.set()
+        await channel.stop()

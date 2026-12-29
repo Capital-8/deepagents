@@ -811,11 +811,10 @@ class TalonHost:
                 return _PRIVACY_UNAVAILABLE
             if private != self.is_private(root):
                 if not private:
-                    reply = self._privacy_status(private=False)
                     return await self._reset_conversation(
                         root,
                         private=False,
-                        confirm=lambda: channel.send_message(message.conversation_id, reply),
+                        notify=lambda text: channel.send_message(message.conversation_id, text),
                     )
                 error = await self._reset_conversation(root, private=True)
                 if error:
@@ -1935,7 +1934,7 @@ class TalonHost:
         root: str,
         *,
         private: bool | None = None,
-        confirm: Callable[[], Awaitable[SendResult]] | None = None,
+        notify: Callable[[str], Awaitable[SendResult]] | None = None,
     ) -> str | None:
         current = self._agent_conversation_id(root)
         try:
@@ -1946,18 +1945,18 @@ class TalonHost:
                 return "Could not recover the interrupted turn. Privacy is unchanged. Please retry."
             previous = self._conversations.get(root, _Conversation())
             state = previous.advance(private=private)
-            path = self.config.conversation_state_path
-            if confirm is not None:
-                # Stage the new session durably, but a crash or lost confirmation must
-                # leave privacy on. Other conversations may change during delivery.
-                _save_conversations(path, {**self._conversations, root: state}, pending_exit=root)
-                if not (await send_with_retry(confirm)).success:
-                    return "Could not confirm the change. Privacy is still on."
-            conversations = {**self._conversations, root: state}
-            _save_conversations(path, conversations)
+            if notify:
+                warning = (
+                    "Leaving privacy mode. New messages may be saved and traced. "
+                    "Check /privacy if you don't receive confirmation."
+                )
+                if not (await send_with_retry(lambda: notify(warning))).success:
+                    return "Could not deliver the warning. Privacy is still on."
+            self._save_session(root, state)
         except Exception:  # noqa: BLE001  # A failed reset must never acknowledge the new mode.
             return "Could not reset this conversation. Privacy is unchanged. Please retry."
-        self._conversations = conversations
+        if notify and not await self._confirm_exit(root, previous, notify):
+            return "Could not confirm the change. Privacy is still on."
         if private is not None:
             self.goals.wake.set()
         if previous.active and isinstance(self.agent, PrivateRuntime):
@@ -1966,6 +1965,24 @@ class TalonHost:
             except Exception:  # noqa: BLE001  # The old session is unreachable after a durable reset.
                 logger.warning("Could not release isolated private memory. Restart to clear it.")
         return None
+
+    async def _confirm_exit(
+        self, root: str, previous: _Conversation, notify: Callable[[str], Awaitable[SendResult]]
+    ) -> bool:
+        delivered = False
+        try:
+            status = self._privacy_status(private=False)
+            delivered = (await send_with_retry(lambda: notify(status))).success
+        finally:
+            if not delivered:
+                self._conversations[root] = previous
+                _save_conversations(self.config.conversation_state_path, self._conversations)
+        return delivered
+
+    def _save_session(self, root: str, state: _Conversation) -> None:
+        conversations = {**self._conversations, root: state}
+        _save_conversations(self.config.conversation_state_path, conversations)
+        self._conversations = conversations
 
     async def _cancel_conversation(
         self,
@@ -3141,8 +3158,6 @@ def _load_conversations(path: Path) -> dict[str, _Conversation]:
             or (isinstance(value, dict) and not isinstance(private, bool))
         ):
             raise RuntimeError(msg)
-        if isinstance(value, dict) and value.get("pending_exit"):
-            private = True
         conversations[root] = _Conversation(reset, private)
     return conversations
 
@@ -3163,17 +3178,11 @@ def _load_model_selections(path: Path) -> dict[str, str]:
     return state
 
 
-def _save_conversations(
-    path: Path, conversations: Mapping[str, _Conversation], *, pending_exit: str | None = None
-) -> None:
+def _save_conversations(path: Path, conversations: Mapping[str, _Conversation]) -> None:
     state = {
         root: entry.reset
         if not entry.ever_private
-        else {
-            "reset": entry.reset,
-            "private": entry.private,
-            **({"pending_exit": True} if root == pending_exit else {}),
-        }
+        else {"reset": entry.reset, "private": entry.private}
         for root, entry in conversations.items()
     }
     _write_json_state(path, state)
