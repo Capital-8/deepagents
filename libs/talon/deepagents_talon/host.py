@@ -38,6 +38,7 @@ from deepagents_talon.breakout import BreakoutFailure
 from deepagents_talon.channels.base import (
     ChannelExposure,
     ExposureMode,
+    MediaGuard,
     send_with_retry,
 )
 from deepagents_talon.channels.discord import DiscordChannel
@@ -556,7 +557,10 @@ class TalonHost:
 
     def _bind_channel(self, channel: ChannelAdapter) -> None:
         channel.set_message_handler(
-            lambda message, current=channel: self.receive_message(current, message),
+            MediaGuard(
+                lambda message: self.receive_message(channel, message),
+                lambda message, prepare: self._receive_inbound(channel, message, prepare),
+            ),
         )
         if isinstance(channel, ReactionChannelAdapter):
             channel.set_reaction_handler(
@@ -605,13 +609,28 @@ class TalonHost:
             channel: Channel that delivered the message.
             message: Inbound message to process.
         """
+        await self._receive_inbound(channel, message)
+
+    async def _receive_inbound(
+        self,
+        channel: ChannelAdapter,
+        message: ChannelMessage,
+        prepare: Callable[[], Awaitable[ChannelMessage]] | None = None,
+    ) -> None:
         provider = await _channel_provider(channel)
-        command = _command_name(message.text)
         channel_conversation_id = message.conversation_id
-        conversation_root = self._conversation_root(
-            provider or type(channel).__name__,
-            channel_conversation_id,
-        )
+        if not provider:
+            error = "Could not verify privacy for this channel. Please retry."
+            await send_with_retry(lambda: channel.send_message(channel_conversation_id, error))
+            return
+        conversation_root = self._conversation_root(provider, channel_conversation_id)
+        if prepare is not None:
+            async with self._conversation_lock(conversation_root):
+                if self._is_private(conversation_root):
+                    await _decline_media(channel, channel_conversation_id)
+                    return
+                message = await prepare()
+        command = _command_name(message.text)
         if command == chat_commands.HELP:
             self.goals.take_proposal(conversation_root, message)
             topic = _command_argument(message.text).lower()
@@ -624,6 +643,7 @@ class TalonHost:
             questions is not None
             and message.sender_id == questions.sender_id
             and command is None
+            and not self._is_private(conversation_root)
             and _is_voice_message(message)
         ):
             message = await transcribe_voice_message(self.voice_transcriber, message)
@@ -636,6 +656,11 @@ class TalonHost:
             self._history_roots[conversation_root] = scope
             async with self._conversation_lock(conversation_root):
                 agent_conversation_id = self._agent_conversation_id(conversation_root)
+                if self._is_private(conversation_root) and (
+                    prepare or message.metadata.get("media_type")
+                ):
+                    await _decline_media(channel, channel_conversation_id)
+                    return
                 if questions is not None and (
                     self._pending_questions.get(agent_conversation_id) is not questions
                     or questions.future.done()
@@ -649,44 +674,54 @@ class TalonHost:
                     )
                     return
 
-                # A channel can replay private replies even after exit and restart.
-                # Without reliable session boundaries, omit its entire thread history.
-                if self._conversations.get(conversation_root, _Conversation()).private is not None:
-                    metadata = dict(message.metadata)
-                    for _, key in _THREAD_CONTEXT_KEYS:
-                        metadata.pop(key, None)
-                    message = replace(message, metadata=metadata)
-                proposal = self.goals.take_proposal(conversation_root, message)
-                if await self._handle_conversation_command(
-                    channel,
-                    message,
-                    conversation_root=conversation_root,
-                    provider=provider,
-                ):
-                    return
+                await self._dispatch_inbound(channel, message, conversation_root, provider)
 
-                if await self._intercept_authorization_message(
-                    channel,
-                    message,
-                    provider=_channel_key(channel, provider),
-                    agent_conversation_id=agent_conversation_id,
-                ):
-                    return
+    async def _dispatch_inbound(
+        self,
+        channel: ChannelAdapter,
+        message: ChannelMessage,
+        conversation_root: str,
+        provider: str,
+    ) -> None:
+        agent_conversation_id = self._agent_conversation_id(conversation_root)
+        # A channel can replay private replies even after exit and restart.
+        # Without reliable session boundaries, omit its entire thread history.
+        if self._conversations.get(conversation_root, _Conversation()).private is not None:
+            metadata = dict(message.metadata)
+            for _, key in _THREAD_CONTEXT_KEYS:
+                metadata.pop(key, None)
+            message = replace(message, metadata=metadata)
+        proposal = self.goals.take_proposal(conversation_root, message)
+        if await self._handle_conversation_command(
+            channel,
+            message,
+            conversation_root=conversation_root,
+            provider=provider,
+        ):
+            return
 
-                if await self._intercept_attention_reply(channel, message, conversation_root):
-                    return
+        if await self._intercept_authorization_message(
+            channel,
+            message,
+            provider=_channel_key(channel, provider),
+            agent_conversation_id=agent_conversation_id,
+        ):
+            return
 
-                await self._replace_agent_turn(
-                    _BackgroundRoute(
-                        channel=channel,
-                        message=message,
-                        conversation_root=conversation_root,
-                        conversation_id=agent_conversation_id,
-                        provider=provider,
-                        goal_proposal=proposal,
-                    ),
-                    user_interrupted=True,
-                )
+        if await self._intercept_attention_reply(channel, message, conversation_root):
+            return
+
+        await self._replace_agent_turn(
+            _BackgroundRoute(
+                channel=channel,
+                message=message,
+                conversation_root=conversation_root,
+                conversation_id=agent_conversation_id,
+                provider=provider,
+                goal_proposal=proposal,
+            ),
+            user_interrupted=True,
+        )
 
     async def _handle_conversation_command(
         self,
@@ -2876,6 +2911,11 @@ def _scheduled_metadata(job: CronJob) -> dict[str, object]:
 
 def _conversation_key(provider: str, conversation_id: str) -> str:
     return f"{provider}:{conversation_id}"
+
+
+async def _decline_media(channel: ChannelAdapter, chat: str) -> None:
+    notice = "Attachments require saving files. Please send text while privacy is on."
+    await send_with_retry(lambda: channel.send_message(chat, notice))
 
 
 async def _send_typing(channel: ChannelAdapter, conversation_id: str) -> None:

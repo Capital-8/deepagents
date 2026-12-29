@@ -5,11 +5,12 @@ from typing import TYPE_CHECKING
 
 from deepagents_talon.channels.base import ChannelExposure
 from deepagents_talon.host import TalonHost
-from deepagents_talon.interfaces import ChannelMessage
+from deepagents_talon.interfaces import ChannelMessage, ChannelStatus
 from tests.conftest import RecordingChannel
 from tests.test_host import (
     ArchiveAgent,
     BackgroundAgent,
+    CancellationResistantAgent,
     ExplodingAgent,
     _config,
     _wait_for_request,
@@ -167,4 +168,39 @@ async def test_private_failures_stay_out_of_logs_and_durable_goal_commands(
         assert "privacy" in await chat.ask("/status")
         assert len(agent.requests) == 1
     finally:
+        await host.stop()
+
+
+async def test_unknown_channel_identity_blocks_turns(tmp_path: Path) -> None:
+    chat = Chat()
+    agent = ArchiveAgent()
+    host = TalonHost(config=_config(tmp_path), agent=agent, channels=[chat])
+    await host.start()
+    try:
+        await chat.ask("/privacy on")
+        chat.status_report = ChannelStatus(provider="", connected=False, detail="unknown")
+        assert "privacy" in await chat.ask("sensitive")
+        assert not agent.requests
+    finally:
+        await host.stop()
+
+
+async def test_cancel_timeout_keeps_private_turn_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("deepagents_talon.host._CANCEL_TIMEOUT_SECONDS", 0.01)
+    chat = Chat()
+    agent = CancellationResistantAgent()
+    host = TalonHost(config=_config(tmp_path), agent=agent, channels=[chat])
+    await host.start()
+    try:
+        await chat.ask("/privacy on")
+        await chat.receive("block")
+        await _wait_for_request(agent, "block")
+        assert "Could not stop" in await chat.ask("/privacy off")
+        assert "Privacy is on" in await chat.ask("/privacy")
+        assert "Could not stop" in await chat.ask("another turn")
+        assert len(agent.requests) == 1
+    finally:
+        agent.released.set()
         await host.stop()
