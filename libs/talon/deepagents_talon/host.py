@@ -1401,7 +1401,9 @@ class TalonHost:
                 message_handler=message_handler,
                 breakout_handler=None if turn.private else breakout_handler,
                 question_handler=question_handler,
-                file_handler=self._file_handler(
+                file_handler=None
+                if turn.private
+                else self._file_handler(
                     channel,
                     message.conversation_id,
                     lambda: (
@@ -1896,6 +1898,8 @@ class TalonHost:
             outcome = await self._cancel_conversation_tasks(current)
             if outcome is _CancelOutcome.TIMEOUT:
                 return _CANCEL_TIMEOUT_MESSAGE
+            if private is not None and outcome is _CancelOutcome.DEGRADED:
+                return "Could not recover the interrupted turn. Privacy is unchanged. Please retry."
             if self._is_private(root) and isinstance(self.agent, PrivateRuntime):
                 await self.agent.discard_private(current)
             state = self._conversations.get(root, _Conversation()).advance(private=private)

@@ -111,6 +111,8 @@ async def test_private_turns_follow_resets_restarts_and_repeated_commands(tmp_pa
     assert follow.private
     assert fresh.private
     assert "history_channel" not in private.metadata
+    assert first.file_handler is not None
+    assert private.file_handler is None
     restarted = TalonHost(config=config, agent=agent, channels=[chat])
     await restarted.start()
     try:
@@ -270,5 +272,26 @@ async def test_text_metadata_is_not_an_attachment(tmp_path: Path) -> None:
         )
         await _wait_for_sent_count(chat, 2)
         assert chat.sent[-1] == ("chat", "reply:text")
+    finally:
+        await host.stop()
+
+
+async def test_failed_interruption_recovery_does_not_confirm_a_switch(tmp_path: Path) -> None:
+    class BrokenRecovery(PrivateAgent):
+        async def recover_private(self, conversation_id: str) -> None:
+            msg = f"repair failed for {conversation_id}"
+            raise RuntimeError(msg)
+
+    chat = Chat()
+    agent = BrokenRecovery()
+    host = TalonHost(config=_config(tmp_path), agent=agent, channels=[chat])
+    await host.start()
+    try:
+        await chat.ask("/privacy on")
+        await chat.receive("block")
+        await _wait_for_request(agent, "block")
+        assert "Could not" in await chat.ask("/privacy off")
+        assert "Privacy is on" in await chat.ask("/privacy")
+        assert "Privacy is off" in await chat.ask("/privacy off")
     finally:
         await host.stop()
