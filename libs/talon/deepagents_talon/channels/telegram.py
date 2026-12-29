@@ -743,7 +743,6 @@ class TelegramChannel:
             if self.config.pairing is not None:
                 await self.config.pairing.offer(message, self.send_message)
             return
-        message = await self._prepare_inbound_media(message)
         log_debug_event(
             logger,
             "telegram.inbound.message.dispatching",
@@ -751,7 +750,14 @@ class TelegramChannel:
             media_type=message.metadata.get("media_type"),
             text_chars=len(message.text),
         )
-        await dispatch_message(self._handler, message, provider="Telegram")
+        await dispatch_message(
+            self._handler,
+            message,
+            provider="Telegram",
+            prepare_media=(lambda: self._prepare_inbound_media(message))
+            if message.metadata.get("file_id")
+            else None,
+        )
         log_debug_event(logger, "telegram.inbound.message.dispatched")
 
     def _admits(self, message: ChannelMessage) -> bool:
