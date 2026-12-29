@@ -23,6 +23,30 @@ if TYPE_CHECKING:
     import pytest
 
 
+class PrivateSupport:
+    async def recover_private(self, conversation_id: str) -> None:
+        pass
+
+    async def discard_private(self, conversation_id: str) -> None:
+        pass
+
+
+class PrivateAgent(PrivateSupport, ArchiveAgent):
+    pass
+
+
+class WorkerAgent(PrivateSupport, BackgroundAgent):
+    pass
+
+
+class FailingPrivateAgent(PrivateSupport, ExplodingAgent):
+    pass
+
+
+class StuckAgent(PrivateSupport, CancellationResistantAgent):
+    pass
+
+
 class Chat(RecordingChannel):
     config = SimpleNamespace(exposure=ChannelExposure(operator_ids=frozenset({"owner"})))
 
@@ -38,7 +62,7 @@ async def test_participants_can_check_privacy_but_only_operators_can_change_it(
     tmp_path: Path,
 ) -> None:
     chat = Chat()
-    agent = ArchiveAgent()
+    agent = PrivateAgent()
     config = _config(tmp_path, {"LANGSMITH_TRACING": "true", "LANGSMITH_API_KEY": "test"})
     host = TalonHost(config=config, agent=agent, channels=[chat])
     await host.start()
@@ -65,7 +89,7 @@ async def test_participants_can_check_privacy_but_only_operators_can_change_it(
 async def test_private_turns_follow_resets_restarts_and_repeated_commands(tmp_path: Path) -> None:
     config = _config(tmp_path)
     chat = Chat()
-    agent = ArchiveAgent()
+    agent = PrivateAgent()
     host = TalonHost(config=config, agent=agent, channels=[chat])
     await host.start()
     try:
@@ -106,7 +130,7 @@ async def test_private_turns_follow_resets_restarts_and_repeated_commands(tmp_pa
 async def test_failed_switch_keeps_previous_mode_until_retry(tmp_path: Path) -> None:
     config = _config(tmp_path)
     chat = Chat()
-    agent = ArchiveAgent()
+    agent = PrivateAgent()
     host = TalonHost(config=config, agent=agent, channels=[chat])
     await host.start()
     try:
@@ -129,7 +153,7 @@ async def test_failed_switch_keeps_previous_mode_until_retry(tmp_path: Path) -> 
 
 async def test_switch_cancels_private_turn_worker_and_expected_reply(tmp_path: Path) -> None:
     chat = Chat()
-    agent = BackgroundAgent()
+    agent = WorkerAgent()
     host = TalonHost(config=_config(tmp_path), agent=agent, channels=[chat])
     await host.start()
     try:
@@ -157,7 +181,7 @@ async def test_private_failures_stay_out_of_logs_and_durable_goal_commands(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     chat = Chat()
-    agent = ExplodingAgent()
+    agent = FailingPrivateAgent()
     host = TalonHost(config=_config(tmp_path), agent=agent, channels=[chat])
     await host.start()
     try:
@@ -173,7 +197,7 @@ async def test_private_failures_stay_out_of_logs_and_durable_goal_commands(
 
 async def test_unknown_channel_identity_blocks_turns(tmp_path: Path) -> None:
     chat = Chat()
-    agent = ArchiveAgent()
+    agent = PrivateAgent()
     host = TalonHost(config=_config(tmp_path), agent=agent, channels=[chat])
     await host.start()
     try:
@@ -190,7 +214,7 @@ async def test_cancel_timeout_keeps_private_turn_isolated(
 ) -> None:
     monkeypatch.setattr("deepagents_talon.host._CANCEL_TIMEOUT_SECONDS", 0.01)
     chat = Chat()
-    agent = CancellationResistantAgent()
+    agent = StuckAgent()
     host = TalonHost(config=_config(tmp_path), agent=agent, channels=[chat])
     await host.start()
     try:
@@ -204,3 +228,31 @@ async def test_cancel_timeout_keeps_private_turn_isolated(
     finally:
         agent.released.set()
         await host.stop()
+
+
+async def test_runtime_without_private_support_cannot_confirm_or_resume_private_turns(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    chat = Chat()
+    agent = ArchiveAgent()
+    host = TalonHost(config=config, agent=agent, channels=[chat])
+    await host.start()
+    try:
+        assert "unavailable" in await chat.ask("/privacy on")
+    finally:
+        await host.stop()
+    supported = TalonHost(config=config, agent=PrivateAgent(), channels=[chat])
+    await supported.start()
+    try:
+        assert "text only" in await chat.ask("/privacy on")
+    finally:
+        await supported.stop()
+    restarted = TalonHost(config=config, agent=agent, channels=[chat])
+    await restarted.start()
+    try:
+        assert "unavailable" in await chat.ask("sensitive")
+        assert not agent.requests
+        assert "Privacy is off" in await chat.ask("/privacy off")
+    finally:
+        await restarted.stop()

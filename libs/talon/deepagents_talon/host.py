@@ -120,6 +120,7 @@ SignalHandler = Callable[[int, FrameType | None], object] | int | None
 
 logger = logging.getLogger(__name__)
 
+_PRIVACY_UNAVAILABLE = "Private turns are unavailable with this runtime. No turn was started."
 _PAIR_OPERATOR_ONLY_MESSAGE = "Only an operator can manage sender pairing."
 _PAIR_DM_ONLY_MESSAGE = "Run /pair in a direct message with this assistant."
 _PAIR_DISABLED_MESSAGE = "Sender pairing is not enabled on this channel."
@@ -773,10 +774,15 @@ class TalonHost:
             if not _is_operator(channel, message):
                 return "Only an operator can change privacy mode."
             private = argument == "on"
+            if private and not isinstance(self.agent, PrivateRuntime):
+                return _PRIVACY_UNAVAILABLE
             if private != self._is_private(root):
                 error = await self._reset_conversation(root, private=private)
                 if error:
                     return error
+        return self._privacy_status(root)
+
+    def _privacy_status(self, root: str) -> str:
         private = self._is_private(root)
         tracing = not private and langsmith_tracing_enabled(self.config.env)
         history = (
@@ -785,7 +791,8 @@ class TalonHost:
             and self.agent.history_enabled
         )
         restart = (
-            "Restarting clears private context and keeps privacy on."
+            "Restarting clears private context and keeps privacy on. "
+            "Send text only. Workers, workspace tools, goals and scheduling are unavailable."
             if private
             else "Restarting keeps privacy off."
         )
@@ -1086,6 +1093,11 @@ class TalonHost:
         conversation_id = route.conversation_id
         channel = route.channel
         message = route.message
+        if self._is_private(route.conversation_root) and not isinstance(self.agent, PrivateRuntime):
+            await send_with_retry(
+                lambda: channel.send_message(message.conversation_id, _PRIVACY_UNAVAILABLE)
+            )
+            return None
         if conversation_id in self._blocked:
             await send_with_retry(
                 lambda: channel.send_message(message.conversation_id, _CANCEL_TIMEOUT_MESSAGE)
