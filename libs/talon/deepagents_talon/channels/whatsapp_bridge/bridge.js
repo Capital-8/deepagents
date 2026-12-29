@@ -36,6 +36,7 @@ let botId = null;
 let botIds = [];
 let bridgeMediaSends = 0;
 const queue = [];
+const pendingDownloads = new Map();
 const sentMessageIds = new Set();
 const sentMessages = new Map();
 const sentBodies = new SentBodyReservations();
@@ -208,13 +209,7 @@ async function enqueueMessage(message, fromSelf) {
   }
 
   const [chat, contact] = await Promise.all([safeGetChat(message), safeGetContact(message)]);
-  const media = await downloadMessageMedia(message);
-  const mediaType = classifyMedia(message, media);
-  if (message.hasMedia && media.length === 0) {
-    console.log(
-      `[bridge] Message media unavailable; type=${message.type || "unknown"} mediaType=${mediaType}`,
-    );
-  }
+  const mediaType = classifyMedia(message);
   const senderId = messageSenderId(message, fromSelf, botId, messageFrom);
   const senderName =
     (contact && (contact.pushname || contact.name || contact.shortName)) ||
@@ -249,17 +244,9 @@ async function enqueueMessage(message, fromSelf) {
     senderName,
     message_id: messageId,
     messageId,
-    has_media: Boolean(message.hasMedia || media.length > 0),
-    hasMedia: Boolean(message.hasMedia || media.length > 0),
-    media_paths: media.map((item) => item.path),
-    mediaPaths: media.map((item) => item.path),
-    media_urls: media.map((item) => item.path),
-    mediaUrls: media.map((item) => item.path),
-    media_mime_types: media.map((item) => item.mimeType),
-    mediaMimeTypes: media.map((item) => item.mimeType),
-    media_types: media.map((item) => item.mimeType),
-    mediaTypes: media.map((item) => item.mimeType),
-    media_file_names: media.map((item) => item.fileName),
+    has_media: Boolean(message.hasMedia),
+    hasMedia: Boolean(message.hasMedia),
+    download: message.hasMedia ? () => downloadMessageMedia(message) : undefined,
     from_self: fromSelf,
     fromSelf,
     self_chat: selfChat,
@@ -409,9 +396,9 @@ async function downloadMessageMedia(message) {
   }
 }
 
-function classifyMedia(message, media) {
+function classifyMedia(message) {
   const rawType = String(message.type || "").toLowerCase();
-  const mimeType = messageMimeType(message, media);
+  const mimeType = messageMimeType(message);
   if (rawType === "ptt" || rawType === "audio" || mimeType.startsWith("audio/")) {
     return "voice";
   }
@@ -427,10 +414,7 @@ function classifyMedia(message, media) {
   return "text";
 }
 
-function messageMimeType(message, media) {
-  if (media.length > 0) {
-    return String(media[0].mimeType || "").toLowerCase();
-  }
+function messageMimeType(message) {
   const data = message && message._data ? message._data : {};
   return String(message.mimetype || data.mimetype || data.mimetypeOverride || "").toLowerCase();
 }
@@ -589,12 +573,30 @@ async function handle(req, res) {
     }
 
     if (req.method === "GET" && req.url === "/messages") {
-      sendJson(res, 200, queue.splice(0, queue.length));
+      // The host authorizes downloads while processing this batch, before the next poll.
+      pendingDownloads.clear();
+      const batch = queue.splice(0, queue.length);
+      for (const entry of batch) {
+        if (entry.download) pendingDownloads.set(entry.message_id, entry.download);
+      }
+      sendJson(res, 200, batch);
       return;
     }
 
     if (req.method === "POST" && status !== "connected") {
       sendJson(res, 503, { success: false, error: "WhatsApp bridge is not connected" });
+      return;
+    }
+
+    if (req.method === "POST" && req.url === "/download-media") {
+      const { message_id } = await readJson(req);
+      const download = pendingDownloads.get(message_id);
+      pendingDownloads.delete(message_id);
+      const media = download ? await download() : [];
+      sendJson(res, 200, {
+        media_paths: media.map((item) => item.path),
+        media_mime_types: media.map((item) => item.mimeType),
+      });
       return;
     }
 

@@ -14,6 +14,7 @@ import secrets
 import shlex
 import shutil
 from dataclasses import dataclass, field, replace
+from functools import partial
 from http import HTTPStatus
 from importlib.resources import files
 from pathlib import Path
@@ -68,7 +69,9 @@ DEFAULT_BRIDGE_TOKEN_BYTES = 32
 DEFAULT_WHATSAPP_MAX_MEDIA_BYTES = 64 * 1024 * 1024
 _FAILED_HEALTH_RESTART_THRESHOLD = 3
 _MAX_TCP_PORT = 65_535
-_BRIDGE_ENDPOINTS = frozenset({"/health", "/messages", "/send", "/send-media", "/typing", "/edit"})
+_BRIDGE_ENDPOINTS = frozenset(
+    {"/health", "/messages", "/send", "/send-media", "/download-media", "/typing", "/edit"}
+)
 _REPLY_CONTEXT_STATUSES = frozenset({"not_reply", "resolved", "lookup_failed"})
 OPEN_EXPOSURE_ACK_ENV = "DEEPAGENTS_TALON_WHATSAPP_OPEN_ACK"
 
@@ -634,7 +637,14 @@ class WhatsAppChannel:
                             reply_context_status=checked.metadata.get("reply_context_status"),
                             text_chars=len(checked.text),
                         )
-                        await dispatch_message(self._handler, checked, provider="WhatsApp")
+                        await dispatch_message(
+                            self._handler,
+                            checked,
+                            provider="WhatsApp",
+                            prepare_media=partial(self._prepare_inbound_media, checked)
+                            if checked.metadata.get("has_media")
+                            else None,
+                        )
                         log_debug_event(logger, "whatsapp.inbound.message.dispatched")
                     else:
                         log_debug_event(
@@ -655,6 +665,26 @@ class WhatsAppChannel:
                 logger.exception("Failed to poll WhatsApp bridge messages")
                 log_debug_event(logger, "whatsapp.poll.failed")
             await asyncio.sleep(self.config.poll_interval_seconds)
+
+    async def _prepare_inbound_media(self, message: ChannelMessage) -> ChannelMessage:
+        if message.metadata.get("media_paths") or not message.message_id:
+            return message
+        try:
+            result = await self._transport.post(
+                "/download-media", {"message_id": message.message_id}
+            )
+        except _WhatsAppBridgeError:
+            logger.warning("Skipping WhatsApp inbound media after download failure")
+            return message
+        if not isinstance(result, dict):
+            return message
+        downloaded = message_with_media_paths(
+            message,
+            media_paths=_str_list(result.get("media_paths")),
+            mime_types=_str_list(result.get("media_mime_types")),
+            has_media=True,
+        )
+        return _enforce_inbound_media_cap(downloaded, max_bytes=self.config.max_media_bytes)
 
     async def _watch_health(self) -> None:
         while not self._stopped.is_set():

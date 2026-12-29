@@ -30,7 +30,8 @@ _HELP_PREAMBLE = (
     "Each conversation keeps its context."
 )
 _HELP_TRAILER = (
-    "/privacy on stops Talon from tracing and saving new turns. In Slack DMs, use /talon privacy on. "
+    "With privacy on, Talon neither traces nor saves new turns. "
+    "In Slack DMs, use /talon privacy on. "
     "Your chat platform, model provider and external tools may still retain data.\n"
     "MCP: Ask to view, add, update, or remove a server (Linux/macOS), "
     "then approve the change when prompted. Updated tools are available next turn.\n"
