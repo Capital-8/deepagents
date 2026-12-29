@@ -70,6 +70,12 @@ def _load_snapshot(home: Path) -> HooksSnapshot | None:
     )
 
 
+def requires_hooks(home: Path) -> bool:
+    """Check assistant policy without opening a transcript for a private turn."""
+    snapshot = _load_snapshot(home)
+    return snapshot is not None and (bool(snapshot.diagnostics) or any(snapshot.handlers.values()))
+
+
 def hook_approval_required(request: ToolCallRequest) -> bool:
     """Require normal approval unless a hook already denied the call."""
     return hook_permission_behavior(request.state, request.tool_call["id"] or "") != "deny"

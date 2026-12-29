@@ -27,11 +27,14 @@ from deepagents.middleware.filesystem import FilesystemMiddleware, FilesystemPer
 from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
 from deepagents.middleware.skills import SkillsMiddleware
 from deepagents.profiles.provider.provider_profiles import apply_provider_profile
-from langchain.agents.middleware import AgentMiddleware, HumanInTheLoopMiddleware
+from langchain.agents import create_agent
+from langchain.agents.middleware import AgentMiddleware, HumanInTheLoopMiddleware, wrap_model_call
 from langchain.chat_models import init_chat_model
 from langchain_anthropic.middleware import AnthropicPromptCachingMiddleware
 from langchain_core.callbacks import AsyncCallbackManager
+from langchain_core.globals import get_llm_cache
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tools import BaseTool, tool
 from langchain_core.tracers.langchain import LangChainTracer
 from langgraph.checkpoint.memory import InMemorySaver
@@ -92,7 +95,7 @@ from deepagents_talon.history.archive import (
 )
 from deepagents_talon.history.checkpoints import ConversationSaver
 from deepagents_talon.history.records import ArchiveScope
-from deepagents_talon.hooks import ACTIVE_HOOKS, TalonHooks, hook_approval_required
+from deepagents_talon.hooks import ACTIVE_HOOKS, TalonHooks, hook_approval_required, requires_hooks
 from deepagents_talon.interfaces import (
     AgentRequest,
     AgentResult,
@@ -377,6 +380,24 @@ _CRON_EVIDENCE: contextvars.ContextVar[_CronEvidence | None] = contextvars.Conte
 )
 
 
+@wrap_model_call
+async def _private_model_call(
+    request: ModelRequest,
+    handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+) -> ModelResponse | AIMessage:
+    """Bypass shared caches and decline unavailable tools before approval or execution."""
+    if request.model.cache or get_llm_cache() is not None:
+        request = request.override(model=request.model.model_copy(update={"cache": False}))
+    response = await handler(request)
+    allowed = {item.name for item in request.tools if isinstance(item, BaseTool)}
+    for message in response.result:
+        if isinstance(message, AIMessage) and any(
+            call["name"] not in allowed for call in message.tool_calls
+        ):
+            return AIMessage(content="The requested tool is unavailable in privacy mode.")
+    return response
+
+
 class _CronModelBoundary(AgentMiddleware):
     """Record failures at the innermost model handler, never at graph scope."""
 
@@ -541,6 +562,7 @@ class DeepAgentRuntime:
         self.checkpointer = _transcript_saver(
             checkpointer, assistant_dir or TalonConfig.from_env(self.env).home
         )
+        self._private_saver = InMemorySaver()
         self.include_breakout = False
         self.include_web_tools = include_web_tools
         self.recursion_limit = resolved_recursion_limit
@@ -1022,6 +1044,7 @@ class DeepAgentRuntime:
             msg = "Background subagents did not stop; runtime resources remain open"
             raise RuntimeError(msg)
         self._graph = None
+        self._private_saver = InMemorySaver()
         cleanup = getattr(self.checkpointer, "close", None)
         if callable(cleanup):
             result = cleanup()
@@ -1127,7 +1150,21 @@ class DeepAgentRuntime:
         if self._graph is None:
             msg = "DeepAgentRuntime must be started before recovery"
             raise RuntimeError(msg)
-        graph = self._graph
+        await self._recover(self._graph, conversation_id, self.env)
+
+    async def discard_private(self, conversation_id: str) -> None:
+        """Forget a private session after its last turn has stopped."""
+        await self._private_saver.adelete_thread(conversation_id)
+
+    async def recover_private(self, conversation_id: str) -> None:
+        """Repair interrupted tool calls without tracing or touching durable state."""
+        with tracing_context(enabled=False, parent=False), var_child_runnable_config.set(None):
+            graph = self._private_graph(self.approval_store.read())
+            await self._recover(graph, conversation_id, {})
+
+    async def _recover(
+        self, graph: object, conversation_id: str, trace_env: Mapping[str, str]
+    ) -> None:
         config = {"configurable": {"thread_id": conversation_id}}
         get_state = getattr(graph, "aget_state", None)
         update_state = getattr(graph, "aupdate_state", None)
@@ -1137,6 +1174,8 @@ class DeepAgentRuntime:
         snapshot = await get_state(config)
         checkpoint_config = getattr(snapshot, "config", None) or config
         values = cast("AgentState[Any]", getattr(snapshot, "values", {}))
+        if "messages" not in values:  # Cancelled before the first checkpoint.
+            return
         repair = PatchToolCallsMiddleware().before_agent(values, cast("Any", None))
         messages = [] if repair is None else repair.get("messages", [])
         assistant_id = TalonConfig.from_env(self.env).assistant_id
@@ -1161,14 +1200,14 @@ class DeepAgentRuntime:
         }
         with (
             langsmith_trace_context(
-                self.env,
+                trace_env,
                 assistant_id=assistant_id,
                 conversation_id=conversation_id,
                 metadata={},
             ),
             (
                 trace("talon_interrupt_recovery", tags=["talon:interrupt-recovery"])
-                if langsmith_tracing_enabled(self.env)
+                if langsmith_tracing_enabled(trace_env)
                 else contextlib.nullcontext()
             ),
         ):
@@ -1199,6 +1238,9 @@ class DeepAgentRuntime:
         Raises:
             RuntimeError: If the runtime has not been started.
         """
+        if request.private:
+            with tracing_context(enabled=False, parent=False), var_child_runnable_config.set(None):
+                return await self._invoke_private(request)
         pending = self.background.results(request.conversation_id)
         activity = self._activity_callback(request)
         if activity is not None:
@@ -1226,6 +1268,40 @@ class DeepAgentRuntime:
         # model consumed them, not that the user heard about them. Only the host
         # knows whether the reply it is holding actually gets delivered.
         return AgentResult(text=text, background_results=tuple(pending))
+
+    async def _invoke_private(self, request: AgentRequest) -> AgentResult:
+        if self._graph is None:
+            msg = "DeepAgentRuntime must be started before invoke"
+            raise RuntimeError(msg)
+        if any(type(layer) is not TalonMCPMiddleware for layer in self.middleware):
+            return AgentResult(text="Custom middleware cannot run in privacy mode.")
+        home = self.assistant_dir or TalonConfig.from_env(self.env).home
+        if await asyncio.to_thread(requires_hooks, home):
+            return AgentResult(
+                text="Configured hooks require a transcript. Cannot run in privacy mode."
+            )
+        snapshot = self.approval_store.read()
+        async with self._turn_scope(request, self._private_graph(snapshot), snapshot):
+            return AgentResult(text=await self._invoke_until_text(request, None))
+
+    def _private_graph(self, snapshot: ApprovalSnapshot) -> object:
+        # Opt in only to middleware and tools that keep automatic state in memory.
+        return create_agent(
+            model=self._build_model(self.model),
+            system_prompt=(
+                f"{self._base_system_prompt() or ''}\n\nPrivacy mode is on. Workers, goals, "
+                "scheduling, memory, files and external tools are unavailable. Explain these "
+                "limits if asked to use them."
+            ),
+            tools=[current_time, ask_user, *([send_message] if self.verbosity > 1 else [])],
+            middleware=[
+                ModelSelectionMiddleware(),
+                _private_model_call,
+                HumanInTheLoopMiddleware(interrupt_on=self._interrupt_on(snapshot)),
+                TalonContentMiddleware(),
+            ],
+            checkpointer=self._private_saver,
+        )
 
     def _cron_evidence(self, request: AgentRequest) -> _CronEvidence | None:
         if request.metadata.get("trigger") != "cron" or not request.metadata.get(
@@ -1316,7 +1392,8 @@ class DeepAgentRuntime:
             BREAKOUT_HANDLER.set(request.breakout_handler),
             self._hooks.set(None),
         ):
-            self._hooks.set(await self._load_turn_hooks(request))
+            if not request.private:
+                self._hooks.set(await self._load_turn_hooks(request))
             with (
                 progress_messages(None if goal else request.message_handler, self.verbosity),
                 question_scope(_question_handler_from_request(request)),
@@ -1326,7 +1403,7 @@ class DeepAgentRuntime:
             ):
                 async with (
                     self.checkpointer.protect_session(request.conversation_id)
-                    if isinstance(self.checkpointer, ConversationSaver)
+                    if not request.private and isinstance(self.checkpointer, ConversationSaver)
                     else contextlib.nullcontext(),
                     self._turn_models(request),
                 ):
@@ -1622,7 +1699,10 @@ class DeepAgentRuntime:
     ) -> object:
         conversation_id = request.conversation_id
         invoke = partial(
-            self._invoke_payload_with_retries, conversation_id=conversation_id, activity=activity
+            self._invoke_payload_with_retries,
+            conversation_id=conversation_id,
+            activity=activity,
+            private=request.private,
         )
         if request.goal_resume and opener_source:
             snapshot = await self._checkpoint(conversation_id)
@@ -1714,7 +1794,7 @@ class DeepAgentRuntime:
                 },
             ]
         }
-        if self._skills_changed(conversation_id):
+        if not request.private and self._skills_changed(conversation_id):
             # `None` makes `SkillsMiddleware` reload; otherwise a thread keeps
             # the skills it first loaded, even across restarts.
             payload["skills_metadata"] = None
@@ -1747,11 +1827,17 @@ class DeepAgentRuntime:
         payload: object,
         conversation_id: str,
         activity: AgentActivityCallback | None,
+        *,
+        private: bool = False,
     ) -> object:
         config: dict[str, object] = {
             "recursion_limit": self.recursion_limit,
             "configurable": {"thread_id": conversation_id},
         }
+        if private:
+            return await self._invoke_payload_attempts(
+                payload, conversation_id, config, None, private=True
+            )
         metadata: dict[str, object] = {"talon_agent": "main"}
         if (archive_scope := ACTIVE_ARCHIVE_SCOPE.get()) is not None:
             metadata.update(archive_scope, talon_history_read_only=False)
@@ -1809,6 +1895,8 @@ class DeepAgentRuntime:
         conversation_id: str,
         config: dict[str, object],
         turn: RunTree | None,
+        *,
+        private: bool = False,
     ) -> object:
         evidence = _CRON_EVIDENCE.get()
         invoke = self._graph_invoke()
@@ -1836,7 +1924,7 @@ class DeepAgentRuntime:
                     "Retryable agent error in conversation %s; retrying in %ds: %s",
                     conversation_id,
                     backoff,
-                    exc,
+                    type(exc).__name__ if private else exc,
                 )
                 await asyncio.sleep(backoff)
             else:
@@ -2554,7 +2642,7 @@ def _content_block_text(block: object) -> str:
 @contextlib.contextmanager
 def _history_context(request: AgentRequest) -> Generator[None]:
     """Expose the host's history scope, archiving into it only on unscheduled turns."""
-    scope = _history_scope(request)
+    scope = None if request.private else _history_scope(request)
     history = _HISTORY_SCOPE.set(scope)
     archive = ACTIVE_ARCHIVE_SCOPE.set(
         None if request.metadata.get("trigger") in ("cron", "goal") else scope
