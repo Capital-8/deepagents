@@ -21,6 +21,8 @@ from types import FrameType
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
+from langsmith import tracing_context
+
 from deepagents_talon import commands as chat_commands
 from deepagents_talon._files import atomic_write_private_json
 from deepagents_talon.authorization import (
@@ -64,6 +66,7 @@ from deepagents_talon.interfaces import (
     InboundMediaRuntime,
     MCPReloadableRuntime,
     ModelSelectableRuntime,
+    PrivateRuntime,
     ProgressMessageHandler,
     ReactionChannelAdapter,
     SendResult,
@@ -84,6 +87,7 @@ from deepagents_talon.media import (
 from deepagents_talon.observability import (
     USER_INTERRUPTED,
     langsmith_trace_context,
+    langsmith_tracing_enabled,
     log_event,
     stable_log_ref,
 )
@@ -217,12 +221,23 @@ class _CancelOutcome(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class _Conversation:
+    reset: int = 0
+    # None means no private session has ever tainted channel-supplied context.
+    private: bool | None = None
+
+    def advance(self, private: bool | None = None) -> _Conversation:
+        return _Conversation(self.reset + 1, self.private if private is None else private)
+
+
+@dataclass(frozen=True, slots=True)
 class _Turn:
     conversation_root: str
     conversation_id: str
     provider: str | None
     generation: int
     recovery_degraded: bool
+    private: bool = False
     model: str | None = None
     """`/model` selection captured when the turn started, so a later switch cannot reach it."""
     effort: str | None = None
@@ -370,7 +385,7 @@ class TalonHost:
         self._conversation_tasks: defaultdict[str, set[asyncio.Task[None]]] = defaultdict(set)
         self._generations: defaultdict[str, int] = defaultdict(int)
         self._blocked: set[str] = set()
-        self._conversation_resets = _load_conversation_resets(config.conversation_state_path)
+        self._conversations = _load_conversations(config.conversation_state_path)
         self._model_selections = _load_model_selections(config.model_state_path)
         self._effort_selections = _load_model_selections(config.effort_state_path)
         self.goals = Goals(self)
@@ -672,7 +687,10 @@ class TalonHost:
     ) -> bool:
         """Dispatch commands while the caller holds the conversation lock."""
         command = _command_name(message.text)
-        if command == chat_commands.NEW:
+        if command == chat_commands.PRIVACY:
+            reply = await self._privacy_command(channel, message, conversation_root)
+            await send_with_retry(lambda: channel.send_message(message.conversation_id, reply))
+        elif command == chat_commands.NEW:
             await self._start_new_conversation(
                 channel,
                 message.conversation_id,
@@ -704,6 +722,38 @@ class TalonHost:
             # Never forward retired commands to the agent as ordinary work.
             return command == "/planner"
         return True
+
+    async def _privacy_command(
+        self, channel: ChannelAdapter, message: ChannelMessage, root: str
+    ) -> str:
+        argument = _command_argument(message.text).lower()
+        if argument:
+            if argument not in {"on", "off"}:
+                return "Use /privacy, /privacy on or /privacy off."
+            if not _is_operator(channel, message):
+                return "Only an operator can change privacy mode."
+            private = argument == "on"
+            if private != self._is_private(root):
+                error = await self._reset_conversation(root, private)
+                if error:
+                    return error
+        private = self._is_private(root)
+        tracing = not private and langsmith_tracing_enabled(self.config.env)
+        history = (
+            not private
+            and isinstance(self.agent, ConversationHistoryRuntime)
+            and self.agent.history_enabled
+        )
+        restart = (
+            "Restarting clears private context and keeps privacy on."
+            if private
+            else "Restarting keeps privacy off."
+        )
+        return (
+            f"Privacy is {'on' if private else 'off'} for this conversation. "
+            f"Tracing is {'on' if tracing else 'off'} and history is {'on' if history else 'off'}. "
+            f"{restart} Your chat platform, model provider and external tools may still retain data."
+        )
 
     async def _goal_command(
         self, channel: ChannelAdapter, message: ChannelMessage, conversation_root: str
@@ -1021,6 +1071,7 @@ class TalonHost:
                     route.provider,
                     generation,
                     recovery_degraded,
+                    private=self._is_private(route.conversation_root),
                     model=selected_model,
                     effort=selected_effort,
                 ),
@@ -1192,7 +1243,10 @@ class TalonHost:
         # No scheduled turn reaches here: a job's run calls `_invoke_agent` directly, and
         # its delegations finish inside that run rather than earning a delivery turn.
         unattended = bool(route.metadata.get("background_delivery"))
-        if isinstance(self.agent, ConversationHistoryRuntime) and self.agent.history_enabled:
+        if turn.private:
+            metadata.pop("history_chat", None)
+            metadata.pop("history_channel", None)
+        elif isinstance(self.agent, ConversationHistoryRuntime) and self.agent.history_enabled:
             metadata["history_channel"] = _channel_key(channel, turn.provider)
             metadata["history_chat"] = _history_chat(message, turn.provider)
         if turn.recovery_degraded:
@@ -1237,6 +1291,7 @@ class TalonHost:
                 conversation_id=agent_conversation_id,
                 text=message.text,
                 metadata=metadata,
+                private=turn.private,
                 # A scheduled turn has no operator to ask. Approvals are auto-denied
                 # upstream for `trigger: cron`, and an authorization prompt raises on
                 # the absent sender rather than reaching anyone, so both are withheld
@@ -1516,7 +1571,11 @@ class TalonHost:
                 delivered = await self._deliver_agent_result(
                     channel, reply_conversation_id, result, turn=turn
                 )
-                if delivered and self._turn_reaches_chat(turn, agent_conversation_id):
+                if (
+                    delivered
+                    and not turn.private
+                    and self._turn_reaches_chat(turn, agent_conversation_id)
+                ):
                     self.goals.record_proposal(turn.conversation_root, owner, delivered)
                     await self._record_delivery(
                         agent_conversation_id,
@@ -1702,6 +1761,7 @@ class TalonHost:
         conversation_id: str,
         text: str,
         metadata: dict[str, object],
+        private: bool = False,
         approval_handler: Callable[[ToolApprovalRequest], Awaitable[ToolApprovalDecision]]
         | None = None,
         authorization_handler: Callable[[AuthorizationEvent], Awaitable[str | None]] | None = None,
@@ -1722,17 +1782,22 @@ class TalonHost:
             and not metadata.get("background_delivery"),
         }
         try:
-            with langsmith_trace_context(
-                self.config.env,
-                assistant_id=self.config.assistant_id,
-                conversation_id=conversation_id,
-                metadata=metadata,
+            with (
+                tracing_context(enabled=False, parent=False)
+                if private
+                else langsmith_trace_context(
+                    self.config.env,
+                    assistant_id=self.config.assistant_id,
+                    conversation_id=conversation_id,
+                    metadata=metadata,
+                )
             ):
                 return await self.agent.invoke(
                     AgentRequest(
                         conversation_id=conversation_id,
                         text=text,
                         metadata=metadata,
+                        private=private,
                         approval_handler=approval_handler,
                         authorization_handler=authorization_handler,
                         message_handler=message_handler,
@@ -1761,22 +1826,23 @@ class TalonHost:
         *,
         conversation_root: str,
     ) -> None:
-        current_conversation_id = self._agent_conversation_id(conversation_root)
-        outcome = await self._cancel_conversation_tasks(current_conversation_id)
-        if outcome is _CancelOutcome.TIMEOUT:
-            await send_with_retry(
-                lambda: channel.send_message(conversation_id, _CANCEL_TIMEOUT_MESSAGE)
-            )
-            return
-        next_resets = {
-            **self._conversation_resets,
-            conversation_root: self._conversation_resets.get(conversation_root, 0) + 1,
-        }
-        _save_conversation_resets(self.config.conversation_state_path, next_resets)
-        self._conversation_resets = next_resets
+        error = await self._reset_conversation(conversation_root)
         await send_with_retry(
-            lambda: channel.send_message(conversation_id, _NEW_CONVERSATION_MESSAGE)
+            lambda: channel.send_message(conversation_id, error or _NEW_CONVERSATION_MESSAGE)
         )
+
+    async def _reset_conversation(self, root: str, private: bool | None = None) -> str | None:
+        current = self._agent_conversation_id(root)
+        outcome = await self._cancel_conversation_tasks(current)
+        if outcome is _CancelOutcome.TIMEOUT:
+            return _CANCEL_TIMEOUT_MESSAGE
+        if self._is_private(root) and isinstance(self.agent, PrivateRuntime):
+            await self.agent.discard_private(current)
+        state = self._conversations.get(root, _Conversation()).advance(private)
+        conversations = {**self._conversations, root: state}
+        _save_conversations(self.config.conversation_state_path, conversations)
+        self._conversations = conversations
+        return None
 
     async def _cancel_conversation(
         self,
@@ -1869,8 +1935,11 @@ class TalonHost:
         )
         return _CancelOutcome.TIMEOUT
 
+    def _is_private(self, root: str) -> bool:
+        return self._conversations.get(root, _Conversation()).private is True
+
     def _agent_conversation_id(self, conversation_id: str) -> str:
-        reset = self._conversation_resets.get(conversation_id, 0)
+        reset = self._conversations.get(conversation_id, _Conversation()).reset
         if reset == 0:
             return conversation_id
         return f"{conversation_id}{_RESET_THREAD_SEPARATOR}{reset}"
@@ -2908,7 +2977,7 @@ def _json_preview(value: object) -> str:
         return str(value)
 
 
-def _load_conversation_resets(path: Path) -> dict[str, int]:
+def _load_conversations(path: Path) -> dict[str, _Conversation]:
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -2916,16 +2985,20 @@ def _load_conversation_resets(path: Path) -> dict[str, int]:
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         msg = f"failed to load conversation state from {path}"
         raise RuntimeError(msg) from exc
-    if not isinstance(state, dict) or any(
-        not isinstance(key, str)
-        or not isinstance(reset, int)
-        or isinstance(reset, bool)
-        or reset < 1
-        for key, reset in state.items()
-    ):
-        msg = f"invalid conversation state in {path}"
+    msg = f"invalid conversation state in {path}"
+    if not isinstance(state, dict):
         raise RuntimeError(msg)
-    return state
+    conversations = {}
+    for root, value in state.items():
+        # Legacy /new entries are bare counters. Both forms are saved atomically.
+        reset = value.get("reset") if isinstance(value, dict) else value
+        private = value.get("private") if isinstance(value, dict) else None
+        if isinstance(value, dict) and not isinstance(private, bool):
+            raise RuntimeError(msg)
+        if type(reset) is not int or reset < 1:
+            raise RuntimeError(msg)
+        conversations[root] = _Conversation(reset, private)
+    return conversations
 
 
 def _load_model_selections(path: Path) -> dict[str, str]:
@@ -2944,8 +3017,14 @@ def _load_model_selections(path: Path) -> dict[str, str]:
     return state
 
 
-def _save_conversation_resets(path: Path, resets: Mapping[str, int]) -> None:
-    _write_json_state(path, resets)
+def _save_conversations(path: Path, conversations: Mapping[str, _Conversation]) -> None:
+    state = {
+        root: entry.reset
+        if entry.private is None
+        else {"reset": entry.reset, "private": entry.private}
+        for root, entry in conversations.items()
+    }
+    _write_json_state(path, state)
 
 
 def _write_json_state(path: Path, state: Mapping[str, object]) -> None:

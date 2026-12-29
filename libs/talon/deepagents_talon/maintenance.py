@@ -17,8 +17,9 @@ from typing import TYPE_CHECKING
 from deepagents_talon._files import open_regular
 from deepagents_talon.host import (
     _RESET_THREAD_SEPARATOR,
-    _load_conversation_resets,
-    _save_conversation_resets,
+    _Conversation,
+    _load_conversations,
+    _save_conversations,
 )
 
 if TYPE_CHECKING:
@@ -98,11 +99,15 @@ async def reset_history(config: TalonConfig, saver: ConversationSaver, scope: Ar
     channel = scope["talon_history_channel"]
     sessions = await saver.archive.sessions(scope)
     roots = {session.split(_RESET_THREAD_SEPARATOR)[0] for session in sessions}
-    resets = _load_conversation_resets(config.conversation_state_path)
+    resets = _load_conversations(config.conversation_state_path)
     resets.update(
-        {root: resets.get(root, 0) + 1 for root in roots if root.startswith(f"{channel}:")}
+        {
+            root: resets.get(root, _Conversation()).advance()
+            for root in roots
+            if root.startswith(f"{channel}:")
+        }
     )
-    _save_conversation_resets(config.conversation_state_path, resets)
+    _save_conversations(config.conversation_state_path, resets)
     await saver.clear_history(scope)
     if clear_planner:
         await saver.clear_history(
