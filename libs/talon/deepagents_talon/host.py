@@ -645,6 +645,13 @@ class TalonHost:
                     )
                     return
 
+                # A channel can replay private replies even after exit and restart.
+                # Without reliable session boundaries, omit its entire thread history.
+                if self._conversations.get(conversation_root, _Conversation()).private is not None:
+                    metadata = dict(message.metadata)
+                    for _, key in _THREAD_CONTEXT_KEYS:
+                        metadata.pop(key, None)
+                    message = replace(message, metadata=metadata)
                 proposal = self.goals.take_proposal(conversation_root, message)
                 if await self._handle_conversation_command(
                     channel,
