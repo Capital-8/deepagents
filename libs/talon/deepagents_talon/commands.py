@@ -30,6 +30,8 @@ _HELP_PREAMBLE = (
     "Each conversation keeps its context."
 )
 _HELP_TRAILER = (
+    "/privacy on stops Talon from tracing and saving new turns. In Slack DMs, use /talon privacy on. "
+    "Your chat platform, model provider and external tools may still retain data.\n"
     "MCP: Ask to view, add, update, or remove a server (Linux/macOS), "
     "then approve the change when prompted. Updated tools are available next turn.\n"
     "OAuth: Ask to authenticate a configured MCP server. Open the sign-in link, "
@@ -93,6 +95,11 @@ CHAT_COMMANDS: tuple[ChatCommand, ...] = (
         "Operator only: start or manage goals here. See /help goal for commands.",
         argument="An objective or a command. Use /help goal for details.",
     ),
+    ChatCommand(
+        "privacy",
+        "Check privacy for this conversation. Operators can use /privacy on or /privacy off.",
+        argument="Use on or off to switch modes, or omit to check privacy.",
+    ),
 )
 """Every command the host dispatches, in the order `/help` lists them."""
 
@@ -105,6 +112,7 @@ PAIR = CHAT_COMMANDS[5].text
 MODEL = CHAT_COMMANDS[6].text
 EFFORT = CHAT_COMMANDS[7].text
 GOAL = CHAT_COMMANDS[8].text
+PRIVACY = CHAT_COMMANDS[9].text
 
 GOAL_HELP = """/goal <objective> — Start a finite goal and draft its completion criteria.
 /goal — Summarize unfinished goals here.
