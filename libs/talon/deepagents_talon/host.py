@@ -21,8 +21,6 @@ from types import FrameType
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
-from langsmith import tracing_context
-
 from deepagents_talon import commands as chat_commands
 from deepagents_talon._files import atomic_write_private_json
 from deepagents_talon.authorization import (
@@ -38,7 +36,9 @@ from deepagents_talon.breakout import BreakoutFailure
 from deepagents_talon.channels.base import (
     ChannelExposure,
     ExposureMode,
-    MediaGuard,
+    InboundGuard,
+    PrepareContext,
+    PrepareMedia,
     send_with_retry,
 )
 from deepagents_talon.channels.discord import DiscordChannel
@@ -87,10 +87,12 @@ from deepagents_talon.media import (
 )
 from deepagents_talon.observability import (
     USER_INTERRUPTED,
+    ambient_tracing_enabled,
     langsmith_trace_context,
     langsmith_tracing_enabled,
     log_event,
     stable_log_ref,
+    suppress_tracing,
 )
 from deepagents_talon.pairing import (
     APPROVED_NOTICE,
@@ -227,6 +229,14 @@ class _Conversation:
     reset: int = 0
     # None means no private session has ever tainted channel-supplied context.
     private: bool | None = None
+
+    @property
+    def active(self) -> bool:
+        return self.private is True
+
+    @property
+    def ever_private(self) -> bool:
+        return self.private is not None
 
     def advance(self, *, private: bool | None = None) -> _Conversation:
         return _Conversation(self.reset + 1, self.private if private is None else private)
@@ -558,9 +568,10 @@ class TalonHost:
 
     def _bind_channel(self, channel: ChannelAdapter) -> None:
         channel.set_message_handler(
-            MediaGuard(
-                lambda message: self.receive_message(channel, message),
-                lambda message, prepare: self._receive_inbound(channel, message, prepare),
+            InboundGuard(
+                lambda message, media, context: self._receive_inbound(
+                    channel, message, media, context
+                )
             ),
         )
         if isinstance(channel, ReactionChannelAdapter):
@@ -616,7 +627,8 @@ class TalonHost:
         self,
         channel: ChannelAdapter,
         message: ChannelMessage,
-        prepare: Callable[[], Awaitable[ChannelMessage]] | None = None,
+        prepare: PrepareMedia | None = None,
+        context: PrepareContext | None = None,
     ) -> None:
         provider = await _channel_provider(channel)
         channel_conversation_id = message.conversation_id
@@ -625,13 +637,27 @@ class TalonHost:
             await send_with_retry(lambda: channel.send_message(channel_conversation_id, error))
             return
         conversation_root = self._conversation_root(provider, channel_conversation_id)
-        if prepare is not None:
-            async with self._conversation_lock(conversation_root):
-                if self._is_private(conversation_root):
-                    await _decline_media(channel, channel_conversation_id)
-                    return
-                message = await prepare()
-        command = _command_name(message.text)
+        # Snapshot the session before network I/O so /stop and mode changes can proceed.
+        state = self._conversations.get(conversation_root, _Conversation())
+        if state.active and (prepare or _has_media(message)):
+            await _decline_media(channel, channel_conversation_id)
+            return
+        if prepare:
+            message = await prepare()
+        if context and not state.ever_private and chat_commands.command_name(message.text) is None:
+            message = await context(message)
+        await self._admit_inbound(channel, message, provider, conversation_root, state)
+
+    async def _admit_inbound(
+        self,
+        channel: ChannelAdapter,
+        message: ChannelMessage,
+        provider: str,
+        conversation_root: str,
+        state: _Conversation,
+    ) -> None:
+        channel_conversation_id = message.conversation_id
+        command = chat_commands.command_name(message.text)
         if command == chat_commands.HELP:
             self.goals.take_proposal(conversation_root, message)
             topic = _command_argument(message.text).lower()
@@ -644,7 +670,7 @@ class TalonHost:
             questions is not None
             and message.sender_id == questions.sender_id
             and command is None
-            and not self._is_private(conversation_root)
+            and not self.is_private(conversation_root)
             and _is_voice_message(message)
         ):
             message = await transcribe_voice_message(self.voice_transcriber, message)
@@ -656,30 +682,28 @@ class TalonHost:
         async with self._history_lock(scope):
             self._history_roots[conversation_root] = scope
             async with self._conversation_lock(conversation_root):
-                agent_conversation_id = self._agent_conversation_id(conversation_root)
-                if self._is_private(conversation_root) and (
-                    prepare is not None
-                    or any(
-                        message.metadata.get(key)
-                        for key in ("has_media", "media_paths", "media_path", "voice_path")
-                    )
-                ):
-                    await _decline_media(channel, channel_conversation_id)
-                    return
-                if questions is not None and (
-                    self._pending_questions.get(agent_conversation_id) is not questions
-                    or questions.future.done()
-                ):
+                notice = self._stale_message_notice(conversation_root, state, questions)
+                if notice:
                     await send_with_retry(
-                        lambda: channel.send_message(
-                            channel_conversation_id,
-                            "That question closed while your voice reply was being transcribed. "
-                            "Please send your reply again if it still applies.",
-                        )
+                        lambda: channel.send_message(channel_conversation_id, notice)
                     )
                     return
-
                 await self._dispatch_inbound(channel, message, conversation_root, provider)
+
+    def _stale_message_notice(
+        self, root: str, state: _Conversation, questions: _PendingQuestions | None
+    ) -> str | None:
+        if questions is not None and (
+            self._pending_questions.get(self._agent_conversation_id(root)) is not questions
+            or questions.future.done()
+        ):
+            return (
+                "That question closed while your voice reply was being transcribed. "
+                "Please send your reply again if it still applies."
+            )
+        if state != self._conversations.get(root, _Conversation()):
+            return "This conversation changed. Check /privacy before sending again."
+        return None
 
     async def _dispatch_inbound(
         self,
@@ -691,7 +715,7 @@ class TalonHost:
         agent_conversation_id = self._agent_conversation_id(conversation_root)
         # A channel can replay private replies even after exit and restart.
         # Without reliable session boundaries, omit its entire thread history.
-        if self._conversations.get(conversation_root, _Conversation()).private is not None:
+        if self._conversations.get(conversation_root, _Conversation()).ever_private:
             metadata = dict(message.metadata)
             for _, key in _THREAD_CONTEXT_KEYS:
                 metadata.pop(key, None)
@@ -737,7 +761,7 @@ class TalonHost:
         provider: str | None,
     ) -> bool:
         """Dispatch commands while the caller holds the conversation lock."""
-        command = _command_name(message.text)
+        command = chat_commands.command_name(message.text)
         if command == chat_commands.STOP:
             await self._cancel_conversation(
                 channel,
@@ -765,12 +789,17 @@ class TalonHost:
         else:
             # Never forward retired commands to the agent as ordinary work.
             return command == "/planner"
-        await send_with_retry(lambda: channel.send_message(message.conversation_id, reply))
+        await self._send_command_reply(channel, message.conversation_id, reply)
         return True
+
+    @staticmethod
+    async def _send_command_reply(channel: ChannelAdapter, chat: str, reply: str | None) -> None:
+        if reply is not None:
+            await send_with_retry(lambda: channel.send_message(chat, reply))
 
     async def _privacy_command(
         self, channel: ChannelAdapter, message: ChannelMessage, root: str
-    ) -> str:
+    ) -> str | None:
         argument = _command_argument(message.text).lower()
         if argument:
             if argument not in {"on", "off"}:
@@ -780,15 +809,23 @@ class TalonHost:
             private = argument == "on"
             if private and not isinstance(self.agent, PrivateRuntime):
                 return _PRIVACY_UNAVAILABLE
-            if private != self._is_private(root):
-                error = await self._reset_conversation(root, private=private)
+            if private != self.is_private(root):
+                if not private:
+                    reply = self._privacy_status(private=False)
+                    return await self._reset_conversation(
+                        root,
+                        private=False,
+                        confirm=lambda: channel.send_message(message.conversation_id, reply),
+                    )
+                error = await self._reset_conversation(root, private=True)
                 if error:
                     return error
-        return self._privacy_status(root)
+        return self._privacy_status(private=self.is_private(root))
 
-    def _privacy_status(self, root: str) -> str:
-        private = self._is_private(root)
-        tracing = not private and langsmith_tracing_enabled(self.config.env)
+    def _privacy_status(self, *, private: bool) -> str:
+        tracing = not private and (
+            langsmith_tracing_enabled(self.config.env) or ambient_tracing_enabled()
+        )
         history = (
             not private
             and isinstance(self.agent, ConversationHistoryRuntime)
@@ -796,7 +833,8 @@ class TalonHost:
         )
         restart = (
             "Restarting clears private context and keeps privacy on. "
-            "Send text only. Workers, workspace tools, goals and scheduling are unavailable."
+            "Send text only. Workers, workspace tools and scheduling are unavailable. "
+            "Goal prompts wait until privacy is off."
             if private
             else "Restarting keeps privacy off."
         )
@@ -816,7 +854,7 @@ class TalonHost:
             return "Deferred. Reply to the original prompt to decide later."
         if not _is_operator(channel, message):
             return "Only an operator can manage goals."
-        if self._is_private(conversation_root):
+        if self.is_private(conversation_root):
             return (
                 "Goals persist across sessions. Leave privacy mode to manage them. "
                 "Existing goals keep running independently."
@@ -925,7 +963,7 @@ class TalonHost:
         return notes
 
     async def _context_doctor(self, conversation_root: str) -> str:
-        if self._is_private(conversation_root):
+        if self.is_private(conversation_root):
             return "Context diagnostics need saved checkpoints. Leave privacy mode to run them."
         if not isinstance(self.agent, ContextDoctorRuntime):
             report = "Context diagnostics are unavailable for this runtime."
@@ -1097,7 +1135,7 @@ class TalonHost:
         conversation_id = route.conversation_id
         channel = route.channel
         message = route.message
-        if self._is_private(route.conversation_root) and not isinstance(self.agent, PrivateRuntime):
+        if self.is_private(route.conversation_root) and not isinstance(self.agent, PrivateRuntime):
             await send_with_retry(
                 lambda: channel.send_message(message.conversation_id, _PRIVACY_UNAVAILABLE)
             )
@@ -1124,7 +1162,7 @@ class TalonHost:
         generation = self._generations[conversation_id] + 1
         self._generations[conversation_id] = generation
         selected_model, selected_effort = self.turn_model_selection()
-        private = self._is_private(route.conversation_root)
+        private = self.is_private(route.conversation_root)
         task = asyncio.create_task(
             self._run_agent_turn(
                 route,
@@ -1157,7 +1195,7 @@ class TalonHost:
     def _schedule_idle_compaction(self, conversation_root: str) -> None:
         """Restart the conversation's inactivity clock for automatic compaction."""
         compact = getattr(self.agent, "compact_idle_conversation", None)
-        if not self._running or not callable(compact) or self._is_private(conversation_root):
+        if not self._running or not callable(compact) or self.is_private(conversation_root):
             return
         self._cancel_idle_compaction(conversation_root)
         task = asyncio.create_task(
@@ -1191,7 +1229,7 @@ class TalonHost:
         async with self._idle_delivery(conversation_root) as owner:
             if (
                 owner is None
-                or self._is_private(conversation_root)
+                or self.is_private(conversation_root)
                 or owner in self._blocked
                 or owner in self._pending_authorizations
                 or owner in self._authorization_flows
@@ -1858,7 +1896,7 @@ class TalonHost:
         }
         try:
             with (
-                tracing_context(enabled=False, parent=False)
+                suppress_tracing()
                 if private
                 else langsmith_trace_context(
                     self.config.env,
@@ -1892,7 +1930,13 @@ class TalonHost:
                 logger.exception("Unhandled agent error in conversation %s", conversation_id)
             raise
 
-    async def _reset_conversation(self, root: str, *, private: bool | None = None) -> str | None:
+    async def _reset_conversation(
+        self,
+        root: str,
+        *,
+        private: bool | None = None,
+        confirm: Callable[[], Awaitable[SendResult]] | None = None,
+    ) -> str | None:
         current = self._agent_conversation_id(root)
         try:
             outcome = await self._cancel_conversation_tasks(current)
@@ -1900,14 +1944,27 @@ class TalonHost:
                 return _CANCEL_TIMEOUT_MESSAGE
             if private is not None and outcome is _CancelOutcome.DEGRADED:
                 return "Could not recover the interrupted turn. Privacy is unchanged. Please retry."
-            if self._is_private(root) and isinstance(self.agent, PrivateRuntime):
-                await self.agent.discard_private(current)
-            state = self._conversations.get(root, _Conversation()).advance(private=private)
+            previous = self._conversations.get(root, _Conversation())
+            state = previous.advance(private=private)
+            path = self.config.conversation_state_path
+            if confirm is not None:
+                # Stage the new session durably, but a crash or lost confirmation must
+                # leave privacy on. Other conversations may change during delivery.
+                _save_conversations(path, {**self._conversations, root: state}, pending_exit=root)
+                if not (await send_with_retry(confirm)).success:
+                    return "Could not confirm the change. Privacy is still on."
             conversations = {**self._conversations, root: state}
-            _save_conversations(self.config.conversation_state_path, conversations)
+            _save_conversations(path, conversations)
         except Exception:  # noqa: BLE001  # A failed reset must never acknowledge the new mode.
             return "Could not reset this conversation. Privacy is unchanged. Please retry."
         self._conversations = conversations
+        if private is not None:
+            self.goals.wake.set()
+        if previous.active and isinstance(self.agent, PrivateRuntime):
+            try:
+                await self.agent.discard_private(current)
+            except Exception:  # noqa: BLE001  # The old session is unreachable after a durable reset.
+                logger.warning("Could not release isolated private memory. Restart to clear it.")
         return None
 
     async def _cancel_conversation(
@@ -1996,7 +2053,7 @@ class TalonHost:
         if not private:
             await self.agent.recover_interrupted(conversation_id)
         elif isinstance(self.agent, PrivateRuntime):
-            with tracing_context(enabled=False, parent=False):
+            with suppress_tracing():
                 await self.agent.recover_private(conversation_id)
 
     def _mark_cancellation_timeout(
@@ -2011,8 +2068,13 @@ class TalonHost:
         )
         return _CancelOutcome.TIMEOUT
 
-    def _is_private(self, root: str) -> bool:
-        return self._conversations.get(root, _Conversation()).private is True
+    def is_private(self, root: str) -> bool:
+        """Check whether a conversation currently suppresses persistence.
+
+        Args:
+            root: Channel-qualified conversation without its session counter.
+        """
+        return self._conversations.get(root, _Conversation()).active
 
     def _agent_conversation_id(self, conversation_id: str) -> str:
         reset = self._conversations.get(conversation_id, _Conversation()).reset
@@ -2498,11 +2560,7 @@ class TalonHost:
         self, channel: ChannelAdapter, message: ChannelMessage, root: str
     ) -> bool:
         # A deferred prompt can still receive an explicit reply while another is active.
-        if (
-            not self._is_private(root)
-            and _is_operator(channel, message)
-            and await self.goals.reply(channel, message, root)
-        ):
+        if _is_operator(channel, message) and await self.goals.reply(channel, message, root):
             return True
         key = self._agent_conversation_id(root)
         if await self._intercept_tool_approval_reply(channel, message, key):
@@ -2827,16 +2885,6 @@ def _prepare_inbound_message(message: ChannelMessage) -> ChannelMessage:
     )
 
 
-def _command_name(text: str) -> str | None:
-    parts = text.strip().split(maxsplit=1)
-    if not parts:
-        return None
-    first = parts[0].lower()
-    if not first.startswith("/"):
-        return None
-    return first.split("@", maxsplit=1)[0]
-
-
 def _command_line(text: str) -> str:
     """Return the line a chat command occupies.
 
@@ -2931,6 +2979,13 @@ def _scheduled_metadata(job: CronJob) -> dict[str, object]:
 
 def _conversation_key(provider: str, conversation_id: str) -> str:
     return f"{provider}:{conversation_id}"
+
+
+def _has_media(message: ChannelMessage) -> bool:
+    return any(
+        message.metadata.get(key)
+        for key in ("has_media", "media_paths", "media_path", "voice_path")
+    )
 
 
 async def _decline_media(channel: ChannelAdapter, chat: str) -> None:
@@ -3086,6 +3141,8 @@ def _load_conversations(path: Path) -> dict[str, _Conversation]:
             or (isinstance(value, dict) and not isinstance(private, bool))
         ):
             raise RuntimeError(msg)
+        if isinstance(value, dict) and value.get("pending_exit"):
+            private = True
         conversations[root] = _Conversation(reset, private)
     return conversations
 
@@ -3106,11 +3163,17 @@ def _load_model_selections(path: Path) -> dict[str, str]:
     return state
 
 
-def _save_conversations(path: Path, conversations: Mapping[str, _Conversation]) -> None:
+def _save_conversations(
+    path: Path, conversations: Mapping[str, _Conversation], *, pending_exit: str | None = None
+) -> None:
     state = {
         root: entry.reset
-        if entry.private is None
-        else {"reset": entry.reset, "private": entry.private}
+        if not entry.ever_private
+        else {
+            "reset": entry.reset,
+            "private": entry.private,
+            **({"pending_exit": True} if root == pending_exit else {}),
+        }
         for root, entry in conversations.items()
     }
     _write_json_state(path, state)

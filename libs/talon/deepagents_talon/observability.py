@@ -19,6 +19,10 @@ from urllib.parse import urlsplit, urlunsplit
 
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import BaseMessage
+from langchain_core.runnables.config import var_child_runnable_config
+from langchain_core.tracers.context import tracing_v2_callback_var
+from langsmith import tracing_context
+from langsmith.utils import tracing_is_enabled
 
 from deepagents_talon._flags import parse_flag
 from deepagents_talon.goal_tools import GoalSuspendedError
@@ -407,6 +411,22 @@ def _parse_json_value(value: object) -> object:
         return value
 
 
+def ambient_tracing_enabled() -> bool:
+    """Check for tracing enabled outside Talon's own configuration."""
+    return tracing_v2_callback_var.get() is not None or bool(tracing_is_enabled())
+
+
+@contextmanager
+def suppress_tracing() -> Generator[None]:
+    """Isolate private runs from ambient traces and inherited callbacks."""
+    with (
+        tracing_context(enabled=False, parent=False),
+        tracing_v2_callback_var.set(None),
+        var_child_runnable_config.set(None),
+    ):
+        yield
+
+
 def langsmith_tracing_enabled(env: Mapping[str, str]) -> bool:
     """Return whether LangSmith tracing is configured for this process.
 
@@ -437,15 +457,6 @@ def langsmith_trace_context(
         metadata: Agent request metadata attached to the trace.
     """
     if not langsmith_tracing_enabled(env):
-        yield
-        return
-
-    try:
-        from langsmith import tracing_context  # noqa: PLC0415
-    except ImportError:
-        logging.getLogger(__name__).warning(
-            "LangSmith tracing requested but langsmith is not installed",
-        )
         yield
         return
 

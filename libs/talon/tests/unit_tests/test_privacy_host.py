@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 from deepagents_talon.channels.base import ChannelExposure
 from deepagents_talon.host import TalonHost
-from deepagents_talon.interfaces import ChannelMessage, ChannelStatus
+from deepagents_talon.interfaces import ChannelMessage, ChannelStatus, SendResult
 from tests.conftest import RecordingChannel
 from tests.test_host import (
     ArchiveAgent,
@@ -295,3 +295,30 @@ async def test_failed_interruption_recovery_does_not_confirm_a_switch(tmp_path: 
         assert "Privacy is off" in await chat.ask("/privacy off")
     finally:
         await host.stop()
+
+
+async def test_undelivered_exit_keeps_privacy_across_restart(tmp_path: Path) -> None:
+    class UnreachableChat(Chat):
+        async def send_message(self, conversation_id: str, text: str) -> SendResult:
+            if "Privacy is off" in text:
+                return SendResult(success=False)
+            return await super().send_message(conversation_id, text)
+
+    chat = UnreachableChat()
+    config = _config(tmp_path)
+    agent = PrivateAgent()
+    host = TalonHost(config=config, agent=agent, channels=[chat])
+    await host.start()
+    try:
+        await chat.ask("/privacy on")
+        await host.receive_message(chat, ChannelMessage("chat", "/privacy off", "owner"))
+        await chat.ask("sensitive")
+        assert agent.requests[-1].private
+    finally:
+        await host.stop()
+    restarted = TalonHost(config=config, agent=agent, channels=[chat])
+    await restarted.start()
+    try:
+        assert "Privacy is on" in await chat.ask("/privacy")
+    finally:
+        await restarted.stop()

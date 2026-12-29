@@ -42,7 +42,13 @@ from deepagents_talon.channels.base import (
     validate_media,
     with_media_error,
 )
-from deepagents_talon.commands import COMMANDS_BY_NAME, ChatCommand, visible_commands
+from deepagents_talon.commands import (
+    COMMANDS_BY_NAME,
+    PRIVACY,
+    ChatCommand,
+    command_name,
+    visible_commands,
+)
 from deepagents_talon.interfaces import (
     ChannelMedia,
     ChannelMessage,
@@ -76,6 +82,7 @@ ALL_CHATS = "*"
 _ENV_PREFIX = "DEEPAGENTS_TALON_DISCORD"
 
 _COMMAND_UNAVAILABLE_MESSAGE = "That command is not available here."
+_PRIVACY_LOCATION = "Use /privacy in a DM or an existing thread."
 _UNAUTHORIZED_MESSAGE = "This assistant does not accept commands from you."
 _COMMAND_NO_REPLY_MESSAGE = "Done."
 _COMMAND_FAILED_MESSAGE = "Something went wrong running that command. Check Talon logs."
@@ -1013,6 +1020,9 @@ class DiscordChannel:
             # answer to every interaction, so a refusal is visible to its sender.
             await inbound.responder.reject(_UNAUTHORIZED_MESSAGE)
             return
+        if command.text == PRIVACY and not inbound.is_dm and inbound.parent_id is None:
+            await inbound.responder.reject(_PRIVACY_LOCATION)
+            return
         log_debug_event(logger, "discord.inbound.interaction.dispatching")
         await inbound.responder.defer()
         sink = _InteractionSink(inbound.channel_id, inbound.responder)
@@ -1070,9 +1080,12 @@ class DiscordChannel:
             if self.config.pairing is not None:
                 await self.config.pairing.offer(message, self.send_message)
             return
-        if not inbound.is_dm:
+        if not inbound.is_dm and inbound.parent_id is None:
+            if command_name(message.text) == PRIVACY:
+                await self.send_message(message.conversation_id, _PRIVACY_LOCATION)
+                return
             # Only after admission, so a refused mention leaves no thread behind.
-            message = await self._route_guild_message(message, inbound)
+            message = await self._open_thread(message, inbound)
         log_debug_event(
             logger,
             "discord.inbound.message.dispatching",
@@ -1082,6 +1095,9 @@ class DiscordChannel:
             self._handler,
             message,
             provider="Discord",
+            prepare_context=(lambda current: self._with_thread_context(current, inbound))
+            if inbound.parent_id is not None
+            else None,
             prepare_media=(lambda: self._prepare_inbound_media(message, inbound.attachments))
             if inbound.attachments
             else None,
@@ -1111,20 +1127,9 @@ class DiscordChannel:
             or (inbound.parent_id is not None and inbound.parent_id in optional)
         )
 
-    async def _route_guild_message(
+    async def _with_thread_context(
         self, message: ChannelMessage, inbound: _DiscordInboundMessage
     ) -> ChannelMessage:
-        """Move a channel mention into its own thread, or add a thread's context.
-
-        Args:
-            message: Admitted message, addressed to the channel it was posted in.
-            inbound: Gateway view of the same message.
-
-        Returns:
-            The message, addressed to its thread and carrying any thread context.
-        """
-        if inbound.parent_id is None:
-            return await self._open_thread(message, inbound)
         context = await self._thread_context(inbound)
         if not context:
             return message

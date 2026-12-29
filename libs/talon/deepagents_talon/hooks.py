@@ -71,7 +71,14 @@ def _load_snapshot(home: Path) -> HooksSnapshot | None:
 
 
 def requires_hooks(home: Path) -> bool:
-    """Check assistant policy without opening a transcript for a private turn."""
+    """Check assistant policy without opening a transcript for a private turn.
+
+    Args:
+        home: Assistant directory containing the hook configuration.
+
+    Returns:
+        Whether hooks or configuration diagnostics prevent a private turn.
+    """
     snapshot = _load_snapshot(home)
     return snapshot is not None and (bool(snapshot.diagnostics) or any(snapshot.handlers.values()))
 

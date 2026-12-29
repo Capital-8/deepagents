@@ -63,6 +63,7 @@ DEFAULT_BRIDGE_PORT = 3000
 DEFAULT_POLL_INTERVAL_SECONDS = 1.0
 DEFAULT_HEALTH_INTERVAL_SECONDS = 5.0
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 10.0
+_MEDIA_DOWNLOAD_TIMEOUT_SECONDS = 300.0
 DEFAULT_BRIDGE_START_TIMEOUT_SECONDS = 10.0
 DEFAULT_BOT_HEADER = "deepagents bot"
 DEFAULT_BRIDGE_TOKEN_BYTES = 32
@@ -251,7 +252,13 @@ class _BridgeTransport:
         msg = f"WhatsApp bridge request failed: {method} {path}"
         url = self.base_url.copy_with(path=path)
         try:
-            async with self._get_client().stream(method, url, json=payload) as response:
+            client = self._get_client()
+            timeout = client.timeout
+            if path == "/download-media":
+                timeout = httpx.Timeout(
+                    self.timeout, read=max(self.timeout, _MEDIA_DOWNLOAD_TIMEOUT_SECONDS)
+                )
+            async with client.stream(method, url, json=payload, timeout=timeout) as response:
                 if response.is_success:
                     return json.loads((await response.aread()).decode())
                 retryable = response.status_code == HTTPStatus.SERVICE_UNAVAILABLE

@@ -992,29 +992,6 @@ class SlackChannel:
             if self.config.pairing is not None:
                 await self._offer_pairing(message, inbound)
             return
-        if not inbound.is_dm and inbound.thread_ts:
-            try:
-                replies = await self._gateway.thread_context(
-                    inbound.channel_id, inbound.thread_ts, inbound.ts
-                )
-                senders = self._exposure.operator_ids | self.config.allowed_user_ids
-                context = "\n".join(
-                    f"{sender}: {text}"
-                    for sender, text in replies
-                    if (self.config.include_other_thread_participants or sender in senders)
-                    and not _contains_oauth_callback(text)
-                )
-            except SlackApiError, OSError, TimeoutError, ValueError:
-                logger.warning("Could not read Slack thread context", exc_info=True)
-                context = "[Slack thread history unavailable; ask for context before acting.]"
-            if context:
-                message = ChannelMessage(
-                    conversation_id=message.conversation_id,
-                    text=message.text,
-                    sender_id=message.sender_id,
-                    message_id=message.message_id,
-                    metadata={**message.metadata, "slack_thread_context": context},
-                )
         log_debug_event(
             logger,
             "slack.inbound.message.dispatching",
@@ -1024,11 +1001,37 @@ class SlackChannel:
             self._handler,
             message,
             provider="Slack",
+            prepare_context=(lambda current: self._with_thread_context(current, inbound))
+            if not inbound.is_dm and inbound.thread_ts
+            else None,
             prepare_media=(lambda: self._prepare_inbound_media(message, inbound.files))
             if inbound.files
             else None,
         )
         log_debug_event(logger, "slack.inbound.message.dispatched")
+
+    async def _with_thread_context(
+        self, message: ChannelMessage, inbound: _SlackInboundMessage
+    ) -> ChannelMessage:
+        if not inbound.thread_ts:
+            return message
+        try:
+            replies = await self._gateway.thread_context(
+                inbound.channel_id, inbound.thread_ts, inbound.ts
+            )
+            senders = self._exposure.operator_ids | self.config.allowed_user_ids
+            context = "\n".join(
+                f"{sender}: {text}"
+                for sender, text in replies
+                if (self.config.include_other_thread_participants or sender in senders)
+                and not _contains_oauth_callback(text)
+            )
+        except SlackApiError, OSError, TimeoutError, ValueError:
+            logger.warning("Could not read Slack thread context", exc_info=True)
+            context = "[Slack thread history unavailable; ask for context before acting.]"
+        if not context:
+            return message
+        return replace(message, metadata={**message.metadata, "slack_thread_context": context})
 
     async def _offer_pairing(self, message: ChannelMessage, inbound: _SlackInboundMessage) -> None:
         pairing = self.config.pairing

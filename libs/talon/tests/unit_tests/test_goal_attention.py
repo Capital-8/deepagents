@@ -22,6 +22,7 @@ from deepagents_talon.pairing import PairingStore, SenderPairing
 from deepagents_talon.questions import Answer, Question, QuestionOption
 from tests.conftest import RecordingChannel
 from tests.test_host import BlockingAgent, _config
+from tests.unit_tests.test_privacy_host import PrivateSupport
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
@@ -44,7 +45,7 @@ class Chat(RecordingChannel):
         return [text for target, text in self.sent if target == chat and marker in text]
 
 
-class Agent(BlockingAgent):
+class Agent(PrivateSupport, BlockingAgent):
     def __init__(self) -> None:
         super().__init__()
         self.decisions: list[tuple[str, str]] = []
@@ -586,3 +587,21 @@ async def test_deferred_live_approval_keeps_its_reaction_route(tmp_path: Path, c
         )
         await until(lambda: bool(agent.decisions))
         assert agent.decisions == [("test:release", "approve")]
+
+
+async def test_private_replies_leave_existing_goal_waiting_until_exit(
+    tmp_path: Path, chat: Chat
+) -> None:
+    async with running(tmp_path, chat) as (_, agent):
+        chat.next_message_id = "question"
+        await chat.say("db", "/goal choose storage")
+        await until(lambda: bool(chat.prompts("db", "Which database?")))
+        await chat.say("db", "/privacy on")
+        await chat.say("db", "private-answer", quote="question")
+        assert "/privacy off" in chat.sent[-1][1]
+        assert len(agent.requests) == 1
+        await chat.say("db", "/privacy off")
+        await chat.say("db", "Postgres", quote="question")
+        await until(lambda: len(agent.requests) == 2)
+        assert "Postgres" in agent.requests[-1].text
+        assert "private-answer" not in agent.requests[-1].text

@@ -138,7 +138,9 @@ class AttentionQueue:
         entries: list[tuple[bool, int, tuple[str, str], LivePrompt | tuple[Goal, Attention]]] = [
             (not item.delivered, item.created, (goal.provider, goal.owner), (goal, item))
             for goal, item in _pending(self.goals)
-            if not item.deferred and item.retry_at_ns <= time_ns()
+            if not item.deferred
+            and item.retry_at_ns <= time_ns()
+            and not self.goals.host.is_private(goal.root)
         ]
         entries.extend(
             (not prompt.ready.is_set(), prompt.created, (prompt.provider, prompt.owner), prompt)
@@ -162,8 +164,10 @@ class AttentionQueue:
             return False
         if quoted is not None:
             return quoted == prompt.message_id
-        if approval and any(
-            item.approval for _, item in _shown(self.goals, prompt.root, prompt.owner)
+        if (
+            approval
+            and not self.goals.host.is_private(prompt.root)
+            and any(item.approval for _, item in _shown(self.goals, prompt.root, prompt.owner))
         ):
             return False
         if not prompt.deferred:
@@ -360,15 +364,21 @@ async def reply(goals: Goals, channel: ChannelAdapter, message: ChannelMessage, 
     if isinstance(channel, SlackChannel) and message.conversation_id.endswith(f":{quoted}"):
         quoted = None
     for goal, item in _shown(goals, root, message.sender_id):
-        if not goals.authorized(channel, goal):
-            continue
-        if quoted is not None and quoted != item.message_id:
+        if not goals.authorized(channel, goal) or (
+            quoted is not None and quoted != item.message_id
+        ):
             continue
         targeted = quoted is not None
+        code, _, word = text.partition(" ")
+        if not targeted and not (
+            code == item.code if item.approval else _structured_reply(item, text)
+        ):
+            continue
+        if goals.host.is_private(root):
+            hint = "Goal replies are saved. Use /privacy off before replying to this prompt."
+            await send_with_retry(partial(channel.send_message, goal.chat, hint))
+            return True
         if item.approval:
-            code, _, word = text.partition(" ")
-            if not targeted and code != item.code:
-                continue
             decision = _parse_tool_approval_reply(word if code == item.code else text, batch=True)
             if decision:
                 _decide(goals, channel, goal, decision)
@@ -379,13 +389,12 @@ async def reply(goals: Goals, channel: ChannelAdapter, message: ChannelMessage, 
                 )
                 await send_with_retry(partial(channel.send_message, goal.chat, hint))
             return True
-        if targeted or _structured_reply(item, text):
-            response = answer(goals, channel, goal, text)
-            sent = await send_with_retry(
-                partial(channel.send_message, goal.chat, redact_credentials(response))
-            )
-            if sent.success and goal.attention is item:
-                item.message_id = sent.message_id
-                goals.save()
-            return True
+        response = answer(goals, channel, goal, text)
+        sent = await send_with_retry(
+            partial(channel.send_message, goal.chat, redact_credentials(response))
+        )
+        if sent.success and goal.attention is item:
+            item.message_id = sent.message_id
+            goals.save()
+        return True
     return False

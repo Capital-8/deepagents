@@ -32,9 +32,9 @@ from langchain.agents.middleware import AgentMiddleware, HumanInTheLoopMiddlewar
 from langchain.chat_models import init_chat_model
 from langchain_anthropic.middleware import AnthropicPromptCachingMiddleware
 from langchain_core.callbacks import AsyncCallbackManager
+from langchain_core.exceptions import ContextOverflowError
 from langchain_core.globals import get_llm_cache
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
-from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tools import BaseTool, tool
 from langchain_core.tracers.langchain import LangChainTracer
 from langgraph.checkpoint.memory import InMemorySaver
@@ -140,6 +140,7 @@ from deepagents_talon.observability import (
     langsmith_tracing_enabled,
     log_event,
     stable_log_ref,
+    suppress_tracing,
 )
 from deepagents_talon.questions import ask_user, question_scope
 from deepagents_talon.subagents import (
@@ -171,6 +172,7 @@ if TYPE_CHECKING:
     from langchain.agents.middleware.types import ModelRequest, ModelResponse, ToolCallRequest
     from langchain_core.callbacks import BaseCallbackHandler
     from langchain_core.language_models import BaseChatModel
+    from langchain_core.runnables import RunnableConfig
     from langgraph.types import Checkpointer, Command, StateSnapshot
     from langsmith.run_trees import RunTree
 
@@ -1153,19 +1155,27 @@ class DeepAgentRuntime:
         await self._recover(self._graph, conversation_id, self.env)
 
     async def discard_private(self, conversation_id: str) -> None:
-        """Forget a private session after its last turn has stopped."""
+        """Forget a private session after its last turn has stopped.
+
+        Args:
+            conversation_id: Session identifier including the reset counter.
+        """
         await self._private_saver.adelete_thread(conversation_id)
 
     async def recover_private(self, conversation_id: str) -> None:
-        """Repair interrupted tool calls without tracing or touching durable state."""
-        with tracing_context(enabled=False, parent=False), var_child_runnable_config.set(None):
+        """Repair interrupted tool calls without tracing or touching durable state.
+
+        Args:
+            conversation_id: Session identifier including the reset counter.
+        """
+        with suppress_tracing():
             graph = self._private_graph(self.approval_store.read())
             await self._recover(graph, conversation_id, {})
 
     async def _recover(
         self, graph: object, conversation_id: str, trace_env: Mapping[str, str]
     ) -> None:
-        config = {"configurable": {"thread_id": conversation_id}}
+        config: RunnableConfig = {"configurable": {"thread_id": conversation_id}}
         get_state = getattr(graph, "aget_state", None)
         update_state = getattr(graph, "aupdate_state", None)
         if not callable(get_state) or not callable(update_state):
@@ -1179,38 +1189,8 @@ class DeepAgentRuntime:
         repair = PatchToolCallsMiddleware().before_agent(values, cast("Any", None))
         messages = [] if repair is None else repair.get("messages", [])
         assistant_id = TalonConfig.from_env(self.env).assistant_id
-        recovery_config = {
-            **checkpoint_config,
-            "configurable": {
-                **checkpoint_config.get("configurable", {}),
-                "thread_id": conversation_id,
-            },
-            "run_name": "talon_interrupt_recovery",
-            "tags": [
-                *checkpoint_config.get("tags", []),
-                "deepagents-talon",
-                f"assistant:{assistant_id}",
-                "talon:interrupt-recovery",
-            ],
-            "metadata": {
-                **checkpoint_config.get("metadata", {}),
-                **_checkpoint_archive_metadata(None),
-                "conversation_id": conversation_id,
-            },
-        }
-        with (
-            langsmith_trace_context(
-                trace_env,
-                assistant_id=assistant_id,
-                conversation_id=conversation_id,
-                metadata={},
-            ),
-            (
-                trace("talon_interrupt_recovery", tags=["talon:interrupt-recovery"])
-                if langsmith_tracing_enabled(trace_env)
-                else contextlib.nullcontext()
-            ),
-        ):
+        recovery_config = _recovery_config(checkpoint_config, conversation_id, assistant_id)
+        with _recovery_trace(trace_env, assistant_id, conversation_id):
             await update_state(
                 recovery_config,
                 {"messages": [*messages, HumanMessage(content=_INTERRUPTED_MESSAGE)]},
@@ -1239,8 +1219,13 @@ class DeepAgentRuntime:
             RuntimeError: If the runtime has not been started.
         """
         if request.private:
-            with tracing_context(enabled=False, parent=False), var_child_runnable_config.set(None):
-                return await self._invoke_private(request)
+            with suppress_tracing():
+                try:
+                    return await self._invoke_private(request)
+                except ContextOverflowError:
+                    return AgentResult(
+                        text="Conversation too long. Use /new to clear context and keep privacy on."
+                    )
         pending = self.background.results(request.conversation_id)
         activity = self._activity_callback(request)
         if activity is not None:
@@ -2654,6 +2639,50 @@ def _history_context(request: AgentRequest) -> Generator[None]:
         _HISTORY_SCOPE.reset(history)
         ACTIVE_ARCHIVE_SCOPE.reset(archive)
         _HISTORY_SESSION.reset(session)
+
+
+def _recovery_config(
+    checkpoint_config: RunnableConfig, conversation_id: str, assistant_id: str
+) -> dict[str, object]:
+    return {
+        **checkpoint_config,
+        "configurable": {
+            **checkpoint_config.get("configurable", {}),
+            "thread_id": conversation_id,
+        },
+        "run_name": "talon_interrupt_recovery",
+        "tags": [
+            *checkpoint_config.get("tags", []),
+            "deepagents-talon",
+            f"assistant:{assistant_id}",
+            "talon:interrupt-recovery",
+        ],
+        "metadata": {
+            **checkpoint_config.get("metadata", {}),
+            **_checkpoint_archive_metadata(None),
+            "conversation_id": conversation_id,
+        },
+    }
+
+
+@contextlib.contextmanager
+def _recovery_trace(
+    trace_env: Mapping[str, str], assistant_id: str, conversation_id: str
+) -> Generator[None]:
+    with (
+        langsmith_trace_context(
+            trace_env,
+            assistant_id=assistant_id,
+            conversation_id=conversation_id,
+            metadata={},
+        ),
+        (
+            trace("talon_interrupt_recovery", tags=["talon:interrupt-recovery"])
+            if langsmith_tracing_enabled(trace_env)
+            else contextlib.nullcontext()
+        ),
+    ):
+        yield
 
 
 def _checkpoint_archive_metadata(scope: ArchiveScope | None) -> dict[str, str | None]:

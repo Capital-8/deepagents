@@ -376,10 +376,18 @@ class PrivateRuntime(Protocol):
     """Runtime supporting memory-only conversations isolated from host history."""
 
     async def discard_private(self, conversation_id: str) -> None:
-        """Forget the private conversation on reset or exit."""
+        """Forget the private conversation on reset or exit.
+
+        Args:
+            conversation_id: Session identifier including the reset counter.
+        """
 
     async def recover_private(self, conversation_id: str) -> None:
-        """Repair an interrupted private conversation in memory."""
+        """Repair an interrupted private conversation in memory.
+
+        Args:
+            conversation_id: Session identifier including the reset counter.
+        """
 
 
 @runtime_checkable

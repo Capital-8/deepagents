@@ -6,6 +6,7 @@ import asyncio
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from langchain_core.tracers.langchain import wait_for_all_tracers
 from langsmith import tracing_context
@@ -15,7 +16,12 @@ from deepagents_talon.channels.discord import (
     _DiscordInboundMessage,
 )
 from deepagents_talon.channels.slack import _SlackFile
-from deepagents_talon.channels.whatsapp import WhatsAppChannel, WhatsAppChannelConfig
+from deepagents_talon.channels.whatsapp import (
+    WhatsAppChannel,
+    WhatsAppChannelConfig,
+    _BridgeTransport,
+    _WhatsAppBridgeError,
+)
 from deepagents_talon.config import TalonConfig
 from deepagents_talon.host import TalonHost
 from deepagents_talon.runtime import DeepAgentRuntime
@@ -24,6 +30,7 @@ from tests.channels.test_slack import _mock_downloads, _response
 from tests.channels.test_whatsapp import RecordingTransport
 from tests.integration_tests import test_discord_host as discord, test_slack_host as slack
 from tests.test_runtime import _RecordingToolModel
+from tests.unit_tests.test_privacy_host import PrivateAgent
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -220,3 +227,111 @@ async def test_whatsapp_saves_only_normal_media_in_a_single_batch(
         await host.stop()
     assert downloads == ["normal"]
     assert "attachments" in str(transport.posts).lower()
+
+
+@pytest.mark.parametrize("provider", ["slack", "discord"])
+async def test_delayed_thread_message_cannot_cross_privacy_exit(
+    tmp_path: Path, provider: str
+) -> None:
+    host, gateway, send = _thread_sender(tmp_path, provider)
+    agent = PrivateAgent()
+    host.agent = agent
+    release = asyncio.Event()
+
+    async def delayed_history(*args: str) -> list[object]:
+        if args[-1] == "2":
+            await release.wait()
+        return []
+
+    gateway.thread_context = delayed_history
+    await host.start()
+    try:
+        await send("1", "/privacy on")
+        pending = asyncio.create_task(send("2", "sensitive"))
+        await discord._drain()
+        await send("3", "/privacy off")
+        release.set()
+        await pending
+        await discord._drain()
+        replies = gateway.posts if isinstance(gateway, slack.StubGateway) else gateway.sent_text
+        assert "Privacy is off" in replies[-1][1]
+        assert [request.private for request in agent.requests] == [True]
+    finally:
+        release.set()
+        await host.stop()
+
+
+def _thread_sender(
+    tmp_path: Path, provider: str
+) -> tuple[
+    TalonHost, slack.StubGateway | discord.StubGateway, Callable[[str, str], Awaitable[None]]
+]:
+    if provider == "slack":
+        host, gateway = slack._host(tmp_path)
+        return (
+            host,
+            gateway,
+            lambda ts, text: gateway.handle_message(
+                slack._mention(ts, thread_ts="1700000000.000000", text=text)
+            ),
+        )
+    host, gateway, _ = discord._host(tmp_path)
+    return (
+        host,
+        gateway,
+        lambda ts, text: gateway._handle_message(
+            _DiscordInboundMessage(
+                "101",
+                ts,
+                "op-1",
+                text,
+                is_dm=False,
+                from_self=False,
+                mentioned=True,
+                history_chat="100",
+                parent_id="100",
+            )
+        ),
+    )
+
+
+async def test_discord_channel_privacy_requires_a_dm_or_existing_thread(tmp_path: Path) -> None:
+    host, gateway, _ = discord._host(tmp_path)
+    host.agent = PrivateAgent()
+    responder = discord.CapturingResponder()
+    gateway.create_thread = AsyncMock(side_effect=OSError)
+    await host.start()
+    try:
+        await gateway._handle_interaction(
+            discord._DiscordInboundInteraction(
+                "privacy", "100", "op-1", "1", is_dm=False, responder=responder, argument="on"
+            )
+        )
+        await gateway._handle_message(
+            _DiscordInboundMessage(
+                "100", "2", "op-1", "/privacy on", is_dm=False, from_self=False, mentioned=True
+            )
+        )
+        assert "DM or an existing thread" in responder.rejects[0]
+        assert "DM or an existing thread" in gateway.sent_text[-1][1]
+    finally:
+        await host.stop()
+
+
+async def test_whatsapp_download_allows_slow_media_without_delaying_other_calls() -> None:
+    async def bridge(request: httpx.Request) -> httpx.Response:
+        if request.extensions["timeout"]["read"] < 60:
+            msg = "slow media"
+            raise httpx.ReadTimeout(msg)
+        return httpx.Response(200, json={"media_paths": ["photo.jpg"]})
+
+    transport = _BridgeTransport(
+        base_url="http://127.0.0.1:3000", timeout=10, transport=httpx.MockTransport(bridge)
+    )
+    try:
+        downloaded = await transport.post("/download-media", {"message_id": "normal"})
+        assert downloaded == {"media_paths": ["photo.jpg"]}
+        with pytest.raises(_WhatsAppBridgeError):
+            await transport.get("/health")
+    finally:
+        await transport.aclose()

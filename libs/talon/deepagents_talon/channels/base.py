@@ -127,23 +127,23 @@ class ChannelExposure:
         )
 
 
+type PrepareMedia = Callable[[], Awaitable[ChannelMessage]]
+type PrepareContext = Callable[[ChannelMessage], Awaitable[ChannelMessage]]
+
+
 @dataclass(frozen=True, slots=True)
-class MediaGuard:
-    """Let the host check privacy before an adapter persists a download.
+class InboundGuard:
+    """Let the host check privacy before fetching thread history or saving files.
 
     Args:
-        receive: Handler for ordinary messages.
-        receive_media: Handler given a deferred download for messages with attachments.
+        receive: Host handler for messages and optional deferred preparation.
     """
 
-    receive: MessageHandler
-    receive_media: Callable[
-        [ChannelMessage, Callable[[], Awaitable[ChannelMessage]]], Awaitable[None]
-    ]
+    receive: Callable[[ChannelMessage, PrepareMedia | None, PrepareContext | None], Awaitable[None]]
 
     async def __call__(self, message: ChannelMessage) -> None:
-        """Deliver a message without attachments."""
-        await self.receive(message)
+        """Deliver an ordinary message."""
+        await self.receive(message, None, None)
 
 
 async def dispatch_message(
@@ -151,7 +151,8 @@ async def dispatch_message(
     message: ChannelMessage,
     *,
     provider: str,
-    prepare_media: Callable[[], Awaitable[ChannelMessage]] | None = None,
+    prepare_media: PrepareMedia | None = None,
+    prepare_context: PrepareContext | None = None,
 ) -> None:
     """Dispatch an inbound message to the registered handler.
 
@@ -159,16 +160,19 @@ async def dispatch_message(
         handler: Host callback for inbound messages, or ``None``.
         message: Channel message to dispatch.
         provider: Provider name for log messages.
+        prepare_context: Optional thread history lookup deferred until admission.
         prepare_media: Optional download deferred until the host permits it.
     """
     if handler is None:
         logger.warning("Dropping %s message because no handler is registered", provider)
         return
+    if isinstance(handler, InboundGuard):
+        await handler.receive(message, prepare_media, prepare_context)
+        return
     if prepare_media is not None:
-        if isinstance(handler, MediaGuard):
-            await handler.receive_media(message, prepare_media)
-            return
         message = await prepare_media()
+    if prepare_context is not None:
+        message = await prepare_context(message)
     await handler(message)
 
 

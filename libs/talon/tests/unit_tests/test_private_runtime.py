@@ -5,19 +5,20 @@ from __future__ import annotations
 import asyncio
 import threading
 from contextlib import asynccontextmanager
+from contextvars import Context
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 import pytest
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.caches import InMemoryCache
+from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage, BaseMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tracers.context import tracing_v2_enabled
 from langchain_core.tracers.langchain import wait_for_all_tracers
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
-from langsmith import tracing_context
+from langsmith import tracing_context, utils as langsmith_utils
 
 from deepagents_talon.history.checkpoints import ConversationSaver
 from deepagents_talon.history.records import ArchiveScope
@@ -42,6 +43,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from langchain_core.language_models import BaseChatModel
+    from langchain_core.outputs import LLMResult
+
+    from deepagents_talon.history.archive import StoreConversationArchive
 
 
 @asynccontextmanager
@@ -117,12 +121,12 @@ async def test_private_retry_and_approval_resume_never_trace_or_log_payload(
     class RetryOnce(ToolModel):
         failed: bool = False
 
-        async def _agenerate(self, *args: object, **kwargs: object) -> ChatResult:
+        async def agenerate(self, *args: object, **kwargs: object) -> LLMResult:
             if not self.failed:
                 self.failed = True
                 msg = "private-error"
                 raise ConnectionError(msg)
-            return await super()._agenerate(*args, **kwargs)
+            return await super().agenerate(*args, **kwargs)
 
     model = RetryOnce(
         responses=[call("send_message", text="private-tool"), AIMessage(content="done")]
@@ -167,13 +171,9 @@ class RecordingEmbeddings(CountingEmbeddings):
         return vectors
 
 
-@pytest.mark.parametrize("tracing", [True, False])
-async def test_sibling_threads_share_archive_but_not_privacy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, tracing: bool
-) -> None:
-    entered = asyncio.Event()
-    release = asyncio.Event()
-
+def pausing_model(
+    entered: asyncio.Event, release: asyncio.Event, inputs: list[list[BaseMessage]]
+) -> ToolModel:
     # Keep the script and recording out of the model serialized in normal traces.
     replies = iter(
         [
@@ -184,21 +184,68 @@ async def test_sibling_threads_share_archive_but_not_privacy(
             "after-answer",
         ]
     )
-    inputs: list[list[BaseMessage]] = []
 
     class PausingModel(ToolModel):
-        async def _agenerate(self, messages: list[BaseMessage], **_kwargs: object) -> ChatResult:
-            if "talon-sensitive-question" in messages[-1].text:
+        async def agenerate(self, messages: list[list[BaseMessage]], **kwargs: object) -> LLMResult:
+            if "talon-sensitive-question" in messages[0][-1].text:
                 entered.set()
                 await release.wait()
-            inputs.append(messages)
-            return ChatResult(
-                generations=[ChatGeneration(message=AIMessage(content=next(replies)))]
-            )
+            inputs.extend(messages)
+            model = ToolModel(responses=[AIMessage(content=next(replies))])
+            return await model.agenerate(messages, **kwargs)
 
-    model = PausingModel(responses=[])
-    monkeypatch.setattr("deepagents_talon.runtime.init_chat_model", lambda *_a, **_kw: model)
+    return PausingModel(responses=[])
+
+
+@asynccontextmanager
+async def storage(
+    tmp_path: Path, embeddings: RecordingEmbeddings
+) -> AsyncIterator[tuple[AsyncSqliteSaver, StoreConversationArchive]]:
+    async with (
+        AsyncSqliteSaver.from_conn_string(str(tmp_path / "checkpoints.sqlite")) as saver,
+        vector_store("sqlite", tmp_path / "vectors.sqlite", embeddings) as store,
+        reopen(tmp_path / "history.sqlite", store) as archive,
+    ):
+        yield saver, archive
+
+
+@pytest.mark.parametrize("tracing", [True, False])
+async def test_sibling_threads_share_archive_but_not_privacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, tracing: bool
+) -> None:
     client = Mock()
+    embeddings = RecordingEmbeddings()
+    scope = ArchiveScope(talon_history_channel="slack", talon_history_chat="C123")
+    await run_siblings(tmp_path, monkeypatch, client, embeddings, tracing=tracing)
+    await asyncio.to_thread(wait_for_all_tracers)
+    traces = str(client.method_calls)
+    assert "talon-sensitive-" not in traces
+    assert bool(client.create_run.call_count) is tracing
+    async with storage(tmp_path, embeddings) as (saver, archive):
+        saved = str([record async for record in saver.alist(None)])
+        entries = str(await archive.entries(scope, limit=20))
+    for records in [saved, entries, str(embeddings.documents), *([traces] if tracing else [])]:
+        assert "talon-sensitive-" not in records
+        for prefix in ("before", "after", "sibling"):
+            assert f"{prefix}-question" in records
+            assert f"{prefix}-answer" in records
+    assert_no_private_artifacts(tmp_path)
+
+
+async def run_siblings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    client: Mock,
+    embeddings: RecordingEmbeddings,
+    *,
+    tracing: bool,
+) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    inputs: list[list[BaseMessage]] = []
+    model = pausing_model(entered, release, inputs)
+    monkeypatch.setattr("deepagents_talon.runtime.init_chat_model", lambda *_a, **_kw: model)
     monkeypatch.setattr("langsmith.run_trees.get_cached_client", lambda: client)
     config = _config(
         tmp_path,
@@ -209,17 +256,8 @@ async def test_sibling_threads_share_archive_but_not_privacy(
         },
     )
     channel = Chat(provider="slack")
-    embeddings = RecordingEmbeddings()
-    scope = ArchiveScope(talon_history_channel="slack", talon_history_chat="C123")
-    checkpoints = str(tmp_path / "checkpoints.sqlite")
-    history = tmp_path / "history.sqlite"
-    vectors = tmp_path / "vectors.sqlite"
     (tmp_path / "hooks.json").write_text('{"hooks": {}}')
-    async with (
-        AsyncSqliteSaver.from_conn_string(checkpoints) as saver,
-        vector_store("sqlite", vectors, embeddings) as store,
-        reopen(history, store) as archive,
-    ):
+    async with storage(tmp_path, embeddings) as (saver, archive):
         runtime = DeepAgentRuntime(
             model="test:model",
             assistant_dir=tmp_path,
@@ -236,24 +274,6 @@ async def test_sibling_threads_share_archive_but_not_privacy(
                 assert await asyncio.to_thread(embeddings.delivered.wait, 3)
             finally:
                 await host.stop()
-
-    await asyncio.to_thread(wait_for_all_tracers)
-    traces = str(client.method_calls)
-    assert "talon-sensitive-" not in traces
-    assert bool(client.create_run.call_count) is tracing
-    async with (
-        AsyncSqliteSaver.from_conn_string(checkpoints) as saver,
-        vector_store("sqlite", vectors, embeddings) as store,
-        reopen(history, store) as archive,
-    ):
-        saved = str([record async for record in saver.alist(None)])
-        entries = str(await archive.entries(scope, limit=20))
-    for records in [saved, entries, str(embeddings.documents), *([traces] if tracing else [])]:
-        assert "talon-sensitive-" not in records
-        for prefix in ("before", "after", "sibling"):
-            assert f"{prefix}-question" in records
-            assert f"{prefix}-answer" in records
-    assert_no_private_artifacts(tmp_path)
 
 
 def assert_no_private_artifacts(tmp_path: Path) -> None:
@@ -331,3 +351,72 @@ async def test_private_mode_never_bypasses_custom_middleware(
         result = await runtime.invoke(AgentRequest("chat", "sensitive", private=True))
         assert "middleware" in result.text
         assert not model.seen
+
+
+async def test_ambient_sdk_tracing_is_reported_and_disabled_for_private_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LANGSMITH_TRACING_V2", "true")
+    langsmith_utils.get_env_var.cache_clear()
+    model = ToolModel(responses=[AIMessage(content="noted")])
+    client = Mock()
+    monkeypatch.setattr("langsmith.run_trees.get_cached_client", lambda: client)
+    monkeypatch.setattr("deepagents_talon.runtime.init_chat_model", lambda *_a, **_kw: model)
+    config = _config(tmp_path, {"DEEPAGENTS_TALON_CONTEXT_SIZE": "30000"})
+    runtime = DeepAgentRuntime(model="test:model", assistant_dir=tmp_path, env=config.env)
+    chat = Chat()
+    host = TalonHost(config=config, agent=runtime, channels=[chat])
+
+    async def converse() -> None:
+        await host.start()
+        try:
+            assert "Tracing is on" in await chat.ask("/privacy")
+            await chat.ask("normal-question")
+            assert "Tracing is off" in await chat.ask("/privacy on")
+            await chat.ask("sensitive-question")
+        finally:
+            await host.stop()
+
+    await asyncio.create_task(converse(), context=Context())
+    await asyncio.to_thread(wait_for_all_tracers)
+    assert "normal-question" in str(client.method_calls)
+    assert "sensitive-question" not in str(client.method_calls)
+
+
+async def test_failed_exit_keeps_memory_only_followup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = _RecordingToolModel(responses=["private-answer", "follow-up"])
+    monkeypatch.setattr("deepagents_talon.runtime.init_chat_model", lambda *_a, **_kw: model)
+    config = _config(tmp_path, {"DEEPAGENTS_TALON_CONTEXT_SIZE": "30000"})
+    runtime = DeepAgentRuntime(model="test:model", assistant_dir=tmp_path, env=config.env)
+    chat = Chat()
+    host = TalonHost(config=config, agent=runtime, channels=[chat])
+    await host.start()
+    try:
+        await chat.ask("/privacy on")
+        await chat.ask("private-input")
+        path = config.conversation_state_path
+        path.rename(path.with_suffix(".bak"))
+        path.mkdir()
+        assert "Could not" in await chat.ask("/privacy off")
+        await chat.ask("continue")
+        assert "private-input" in str(model.seen[-1])
+        assert "private-answer" in str(model.seen[-1])
+    finally:
+        await host.stop()
+
+
+async def test_overflow_recommends_private_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FullModel(ToolModel):
+        async def agenerate(self, *_args: object, **_kwargs: object) -> LLMResult:
+            msg = "private-input"
+            raise ContextOverflowError(msg)
+
+    async with private_runtime(tmp_path, monkeypatch, FullModel(responses=[])) as runtime:
+        result = await runtime.invoke(AgentRequest("chat", "private-input", private=True))
+        assert "/new" in result.text
+        assert "privacy" in result.text
+        assert "private-input" not in result.text

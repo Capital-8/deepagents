@@ -155,3 +155,21 @@ def build_help_message() -> str:
     """
     listing = "\n".join(f"{command.text} — {command.summary}" for command in visible_commands())
     return f"{_HELP_PREAMBLE}\n\n{listing}\n\n{_HELP_TRAILER}"
+
+
+def command_name(text: str) -> str | None:
+    """Parse the leading slash command, including bot-addressed variants.
+
+    Args:
+        text: Incoming chat message.
+
+    Returns:
+        Lowercase command without the bot suffix, or `None` for ordinary chat.
+    """
+    parts = text.strip().split(maxsplit=1)
+    if not parts:
+        return None
+    first = parts[0].lower()
+    if not first.startswith("/"):
+        return None
+    return first.split("@", maxsplit=1)[0]
