@@ -30,6 +30,15 @@ def test_help_message_lists_every_visible_command():
         assert f"{command.text} — {command.summary}" in message
 
 
+def test_help_explains_privacy_scope_and_external_retention() -> None:
+    message = build_help_message()
+
+    assert "/privacy —" in message
+    assert "/talon privacy on" in message
+    assert "this conversation" in message
+    assert "chat platform, model provider and external tools may still retain" in message
+
+
 def test_help_message_omits_hidden_commands():
     message = build_help_message()
     hidden = [command for command in CHAT_COMMANDS if command.hidden]
